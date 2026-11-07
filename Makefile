@@ -27,7 +27,7 @@ remove: clean
 
 install: clean
 	./install.sh
-	./install/firmware.sh --skip-disclaimer
+	./install/mtnet/install.sh
 
 install-dongle: clean
 	./install.sh --dongle-only
@@ -35,4 +35,4 @@ install-dongle: clean
 
 install-debug: clean
 	./install.sh --debug
-	./install/firmware.sh --skip-disclaimer
+	./install/mtnet/install.sh

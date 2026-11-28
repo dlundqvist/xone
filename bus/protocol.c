@@ -1660,11 +1660,14 @@ static int gip_process_pkt_chunked(struct gip_client *client,
 		return 0;
 	}
 
-	/* empty chunk signals the completion of the transfer */
-	err = gip_dispatch_pkt(client, hdr, buf->data, buf->length);
-
-	kfree(buf);
+	/*
+	 * Empty chunk signals the completion of the transfer. Detach the
+	 * buffer first: handling the packet can remove the client (e.g. a
+	 * disconnect status), and it may be freed before this returns.
+	 */
 	client->chunk_buf_out = NULL;
+	err = gip_dispatch_pkt(client, hdr, buf->data, buf->length);
+	kfree(buf);
 
 	return err;
 }

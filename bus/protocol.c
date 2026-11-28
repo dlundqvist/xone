@@ -697,6 +697,25 @@ bool gip_has_interface(struct gip_client *client, const guid_t *guid)
 }
 EXPORT_SYMBOL_GPL(gip_has_interface);
 
+/*
+ * Called from the authentication work, which can still be running while the
+ * driver is being unbound: gip_bus_remove() clears client->drv under drv_lock
+ * before the auth work is cancelled.
+ */
+static int gip_notify_authenticated(struct gip_client *client)
+{
+	int err = 0;
+
+	down(&client->drv_lock);
+
+	if (client->drv && client->drv->ops.authenticated)
+		err = client->drv->ops.authenticated(client);
+
+	up(&client->drv_lock);
+
+	return err;
+}
+
 int gip_set_encryption_key(struct gip_client *client, u8 *key, int len)
 {
 	struct gip_adapter *adap = client->adapter;
@@ -705,9 +724,7 @@ int gip_set_encryption_key(struct gip_client *client, u8 *key, int len)
 	if (!adap->ops->set_encryption_key) {
 		gip_dbg(client, "%s: no callback, notifying driver.\n",
 				__func__);
-		if (client->drv->ops.authenticated)
-			return client->drv->ops.authenticated(client);
-		return 0;
+		return gip_notify_authenticated(client);
 	}
 
 	err = adap->ops->set_encryption_key(adap, key, len);
@@ -716,8 +733,7 @@ int gip_set_encryption_key(struct gip_client *client, u8 *key, int len)
 		return err;
 	}
 
-	if (client->drv->ops.authenticated)
-		client->drv->ops.authenticated(client);
+	gip_notify_authenticated(client);
 
 	return 0;
 }

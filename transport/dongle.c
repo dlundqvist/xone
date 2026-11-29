@@ -866,6 +866,15 @@ static int xone_dongle_process_frame(struct xone_dongle *dongle,
 		 */
 		if (!is_valid_ether_addr(hdr->addr2))
 			return 0;
+
+		/*
+		 * Controllers address their association requests to the
+		 * adapter. Requests for another adapter nearby would
+		 * otherwise take one of our client slots.
+		 */
+		if (!ether_addr_equal(hdr->addr1, dongle->mt.address))
+			return 0;
+
 		return xone_dongle_handle_association(dongle, hdr->addr2);
 	case IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_DISASSOC:
 		return xone_dongle_handle_disassociation(dongle, wcid);

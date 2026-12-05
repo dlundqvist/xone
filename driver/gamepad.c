@@ -8,10 +8,6 @@
 #include <linux/timer.h>
 #include <linux/version.h>
 
-#ifndef from_timer
-#define from_timer timer_container_of
-#endif
-
 #include "common.h"
 #include "../auth/auth.h"
 
@@ -154,9 +150,8 @@ struct gip_gamepad {
 
 static void gip_gamepad_send_rumble(struct timer_list *timer)
 {
-	// from_timer() has been renamed to timer_container_of() in linux 6.16
 	struct gip_gamepad_rumble *rumble =
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,16,0)
+#ifdef from_timer
 		from_timer(rumble, timer, timer);
 #else
 		timer_container_of(rumble, timer, timer);

@@ -876,6 +876,15 @@ static int xone_dongle_process_frame(struct xone_dongle *dongle,
 		 */
 		if (!is_valid_ether_addr(hdr->addr2))
 			return 0;
+
+		/*
+		 * Controllers address their association requests to the
+		 * adapter. Requests for another adapter nearby would
+		 * otherwise take one of our client slots.
+		 */
+		if (!ether_addr_equal(hdr->addr1, dongle->mt.address))
+			return 0;
+
 		return xone_dongle_handle_association(dongle, hdr->addr2);
 	case IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_DISASSOC:
 		return xone_dongle_handle_disassociation(dongle, wcid);
@@ -1199,12 +1208,13 @@ static void xone_dongle_fw_load(struct work_struct *work)
 
 	/*
 	 * xone_mt76_init_radio() ends with xone_mt76_set_pairing(false),
-	 * which sets the beacon pair flag to 0 and a restrictive RX filter.
-	 * In this state already-paired controllers cannot reconnect: they see
-	 * the beacon but are rejected by the filter.
+	 * which sets the beacon pair flag to 0 and a more restrictive RX
+	 * filter. Already-paired controllers can still reconnect in that
+	 * state: their association requests are addressed to the adapter,
+	 * and the filter lets those through.
 	 *
-	 * Enable pairing so controllers present at boot or after a replug
-	 * reconnect automatically without requiring a manual button press.
+	 * Pairing is enabled here anyway, so that controllers present at
+	 * boot or after a replug are picked up without a manual button press.
 	 * The channel scan cycles through all 12 channels at 2 s each
 	 * (24 s per full cycle), so the timeout must be long enough for
 	 * at least two full cycles.  Use the default 60 s timeout.

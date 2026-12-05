@@ -14,6 +14,12 @@
 #include "common.h"
 #include "../auth/auth.h"
 
+#if defined(RHEL_RELEASE_CODE) && defined(RHEL_RELEASE_VERSION)
+#if RHEL_RELEASE_CODE >= RHEL_RELEASE_VERSION(10, 2)
+#define GIP_HS_RHEL_HRTIMER_SETUP
+#endif
+#endif
+
 #define GIP_HS_NAME "Microsoft Xbox Headset"
 
 #define GIP_HS_NUM_BUFFERS 128
@@ -605,7 +611,8 @@ static int gip_headset_probe(struct gip_client *client)
 	INIT_DELAYED_WORK(&headset->work_power_on, gip_headset_power_on);
 	INIT_WORK(&headset->work_register, gip_headset_register);
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,15,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,15,0) && \
+    !defined(GIP_HS_RHEL_HRTIMER_SETUP)
 	hrtimer_init(&headset->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	headset->timer.function = gip_headset_send_samples;
 	hrtimer_init(&headset->start_audio_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);

@@ -5,6 +5,9 @@
 
 #pragma once
 
+#include <linux/mutex.h>
+#include <linux/wait.h>
+
 #include "mt76_defs.h"
 
 #define XONE_MT_EP_IN_CMD 0x05
@@ -23,6 +26,10 @@ enum xone_mt76_led_mode {
 };
 
 enum xone_mt76_event {
+	/* responses to commands sent with a sequence number */
+	XONE_MT_EVT_CMD_DONE = 0x00,
+	XONE_MT_EVT_CMD_ERROR = 0x01,
+	XONE_MT_EVT_CMD_RETRY = 0x02,
 	XONE_MT_EVT_BUTTON = 0x04,
 	XONE_MT_EVT_CHANNELS = 0x0a,
 	XONE_MT_EVT_PACKET_RX = 0x0c,
@@ -60,12 +67,22 @@ struct xone_mt76 {
 
 	struct xone_mt76_channel channels[XONE_MT_NUM_CHANNELS];
 	struct xone_mt76_channel *channel;
+
+	/* see __xone_mt76_send_command() */
+	bool wait_resp;
+	/* serializes commands that wait for a response */
+	struct mutex resp_lock;
+	wait_queue_head_t resp_wait;
+	u8 resp_seq;
+	u8 last_seq;
 };
 
 struct sk_buff *xone_mt76_alloc_message(int len, gfp_t gfp);
 void xone_mt76_prep_command(struct sk_buff *skb, enum mt76_mcu_cmd cmd);
 
 int xone_mt76_set_led_mode(struct xone_mt76 *mt, enum xone_mt76_led_mode mode);
+void xone_mt76_init(struct xone_mt76 *mt);
+void xone_mt76_handle_response(struct xone_mt76 *mt, u8 seq);
 int xone_mt76_load_firmware(struct xone_mt76 *mt, const struct firmware *fw);
 int xone_mt76_init_radio(struct xone_mt76 *mt);
 int xone_mt76_suspend_radio(struct xone_mt76 *mt);

@@ -1124,6 +1124,20 @@ static int gip_send_remaining_chunks(struct gip_client *client, u32 offset)
 	return 0;
 }
 
+/*
+ * Packets are handled in atomic context, so the handlers can't wait for
+ * drv_lock. It's held while the driver is being bound or unbound, when most
+ * packets would be ignored anyway as client->drv isn't set, and while the
+ * driver is notified that authentication completed. The packet is lost either
+ * way, but failing it would also drop the rest of the buffer, and the
+ * transport would log the packet as an error. Drop it quietly instead.
+ */
+static int gip_drop_busy_pkt(struct gip_client *client, const char *func)
+{
+	gip_dbg(client, "%s: driver busy, dropping packet\n", func);
+	return 0;
+}
+
 static int gip_handle_pkt_acknowledge(struct gip_client *client,
 				      void *data, u32 len)
 {
@@ -1227,7 +1241,7 @@ static int gip_handle_pkt_status(struct gip_client *client,
 	batt_lvl = FIELD_GET(GIP_BATT_LEVEL, pkt->status);
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.battery)
 		err = client->drv->ops.battery(client, batt_type, batt_lvl);
@@ -1258,7 +1272,7 @@ static int gip_handle_pkt_extended(struct gip_client *client, void *data,
 	}
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	client->serial.len = len - 2;
 	memcpy(client->serial.data, pkt->serial, client->serial.len);
@@ -1335,7 +1349,7 @@ static int gip_handle_pkt_authenticate(struct gip_client *client,
 	int err = 0;
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.authenticate)
 		err = client->drv->ops.authenticate(client, data, len);
@@ -1358,7 +1372,7 @@ static int gip_handle_pkt_virtual_key(struct gip_client *client,
 		return -EINVAL;
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.guide_button)
 		err = client->drv->ops.guide_button(client, pkt->down);
@@ -1393,7 +1407,7 @@ static int gip_handle_pkt_audio_format_chat(struct gip_client *client,
 		return err;
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.audio_ready)
 		err = client->drv->ops.audio_ready(client);
@@ -1416,7 +1430,7 @@ static int gip_handle_pkt_audio_volume_chat(struct gip_client *client,
 		pkt->mute, pkt->in, pkt->out);
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.audio_volume)
 		err = client->drv->ops.audio_volume(client, pkt->in, pkt->out,
@@ -1459,7 +1473,7 @@ static int gip_handle_pkt_audio_format(struct gip_client *client,
 		return err;
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.audio_ready)
 		err = client->drv->ops.audio_ready(client);
@@ -1482,7 +1496,7 @@ static int gip_handle_pkt_audio_volume(struct gip_client *client,
 		pkt->mute, pkt->in, pkt->out);
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.audio_volume)
 		err = client->drv->ops.audio_volume(client, pkt->in, pkt->out,
@@ -1524,7 +1538,7 @@ static int gip_handle_pkt_hid_report(struct gip_client *client,
 	int err = 0;
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.hid_report)
 		err = client->drv->ops.hid_report(client, data, len);
@@ -1540,7 +1554,7 @@ static int gip_handle_pkt_input(struct gip_client *client,
 	int err = 0;
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.input)
 		err = client->drv->ops.input(client, data, len);
@@ -1561,7 +1575,7 @@ static int gip_handle_pkt_audio_samples(struct gip_client *client,
 		return -EINVAL;
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	out->flow_rate = le16_to_cpu(pkt->flow_rate);
 	if (out->flow_rate != out->buffer_size)
@@ -1582,7 +1596,7 @@ static int gip_handle_pkt_firmware(struct gip_client *client, void *data,
 	int err = 0;
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.firmware)
 		err = client->drv->ops.firmware(client, data, len);

@@ -1326,8 +1326,14 @@ static int xone_dongle_init_urbs_in(struct xone_dongle *dongle,
 		if (!urb)
 			return -ENOMEM;
 
+		/*
+		 * The WLAN buffers take 64 KiB of contiguous memory, which
+		 * GFP_KERNEL gives up on quickly when memory is fragmented.
+		 * The dongle is useless without them, so try harder.
+		 */
 		buf = usb_alloc_coherent(mt->udev, buf_len,
-					 GFP_KERNEL, &urb->transfer_dma);
+					 GFP_KERNEL | __GFP_RETRY_MAYFAIL,
+					 &urb->transfer_dma);
 		if (!buf) {
 			usb_free_urb(urb);
 			return -ENOMEM;
@@ -1458,24 +1464,18 @@ static void xone_dongle_fw_load(struct work_struct *work)
 	}
 
 	err = xone_dongle_init_urbs_out(dongle);
-	if (err) {
-		dongle->fw_state = XONE_DONGLE_FW_STATE_ERROR;
-		return;
-	}
+	if (err)
+		goto err_init_urbs;
 
 	err = xone_dongle_init_urbs_in(dongle, XONE_MT_EP_IN_CMD,
 				       XONE_DONGLE_LEN_CMD_PKT);
-	if (err) {
-		dongle->fw_state = XONE_DONGLE_FW_STATE_ERROR;
-		return;
-	}
+	if (err)
+		goto err_init_urbs;
 
 	err = xone_dongle_init_urbs_in(dongle, XONE_MT_EP_IN_WLAN,
 				       XONE_DONGLE_LEN_WLAN_PKT);
-	if (err) {
-		dongle->fw_state = XONE_DONGLE_FW_STATE_ERROR;
-		return;
-	}
+	if (err)
+		goto err_init_urbs;
 
 	for (int i = 0; i < 3; i++) {
 		err = xone_mt76_init_radio(mt);
@@ -1514,6 +1514,11 @@ static void xone_dongle_fw_load(struct work_struct *work)
 			__func__, err);
 
 	xone_dongle_restart_handshake_check(dongle);
+	return;
+
+err_init_urbs:
+	dongle->fw_state = XONE_DONGLE_FW_STATE_ERROR;
+	dev_err(mt->dev, "%s: init URBs failed: %d\n", __func__, err);
 }
 
 static int xone_dongle_init(struct xone_dongle *dongle)

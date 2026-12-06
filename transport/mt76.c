@@ -204,25 +204,93 @@ static void xone_mt76_prep_message(struct sk_buff *skb, u32 info)
 	memset(skb_put(skb, pad), 0, pad);
 }
 
-void xone_mt76_prep_command(struct sk_buff *skb, enum mt76_mcu_cmd cmd)
+static void xone_mt76_prep_command_seq(struct sk_buff *skb,
+				       enum mt76_mcu_cmd cmd, u8 seq)
 {
 	xone_mt76_prep_message(skb, MT_MCU_MSG_TYPE_CMD |
 			       FIELD_PREP(MT_MCU_MSG_PORT, MT_CPU_TX_PORT) |
-			       FIELD_PREP(MT_MCU_MSG_CMD_TYPE, cmd));
+			       FIELD_PREP(MT_MCU_MSG_CMD_TYPE, cmd) |
+			       FIELD_PREP(MT_MCU_MSG_CMD_SEQ, seq));
 }
 
-static int xone_mt76_send_command(struct xone_mt76 *mt, struct sk_buff *skb,
-				  enum mt76_mcu_cmd cmd)
+void xone_mt76_prep_command(struct sk_buff *skb, enum mt76_mcu_cmd cmd)
 {
+	xone_mt76_prep_command_seq(skb, cmd, 0);
+}
+
+void xone_mt76_init(struct xone_mt76 *mt)
+{
+	mutex_init(&mt->resp_lock);
+	init_waitqueue_head(&mt->resp_wait);
+}
+
+/* called from the IN URB completion for a command response */
+void xone_mt76_handle_response(struct xone_mt76 *mt, u8 seq)
+{
+	WRITE_ONCE(mt->resp_seq, seq);
+	wake_up(&mt->resp_wait);
+}
+
+/*
+ * The MCU queues commands without any flow control: the bulk transfer
+ * completes as soon as the command is buffered, not once it has been run.
+ * Some commands take a while (radio calibration takes about 40 ms), and
+ * when too many commands pile up behind them, the MCU stops responding
+ * until the dongle is power cycled.
+ *
+ * While wait_resp is set, a command is sent with a sequence number, which
+ * makes the MCU send a response once it has run the command, and the next
+ * command is only sent after that. The responses arrive through the IN
+ * URBs, so this only works while they are submitted. Firmware chunks and
+ * client commands (cmd 0) are sent without a sequence number.
+ *
+ * If a response doesn't come, stop waiting for the rest of the sequence
+ * and carry on as before.
+ */
+static int __xone_mt76_send_command(struct xone_mt76 *mt, struct sk_buff *skb,
+				    enum mt76_mcu_cmd cmd, bool wait)
+{
+	bool locked = false;
+	u8 seq = 0;
 	int err;
 
-	xone_mt76_prep_command(skb, cmd);
+	if (wait && cmd && READ_ONCE(mt->wait_resp)) {
+		mutex_lock(&mt->resp_lock);
+		locked = true;
+	}
+
+	/* another command may have stopped the waiting meanwhile */
+	if (locked && READ_ONCE(mt->wait_resp)) {
+		/* 4-bit sequence number, 0 means no response */
+		seq = mt->last_seq % 15 + 1;
+		mt->last_seq = seq;
+		WRITE_ONCE(mt->resp_seq, 0);
+	}
+
+	xone_mt76_prep_command_seq(skb, cmd, seq);
 
 	err = usb_bulk_msg(mt->udev, usb_sndbulkpipe(mt->udev, XONE_MT_EP_OUT),
 			   skb->data, skb->len, NULL, XONE_MT_USB_TIMEOUT);
 	consume_skb(skb);
 
+	if (seq && !err &&
+	    !wait_event_timeout(mt->resp_wait, READ_ONCE(mt->resp_seq) == seq,
+				msecs_to_jiffies(XONE_MT_USB_TIMEOUT))) {
+		dev_info(mt->dev, "%s: no response to command %d, not waiting\n",
+			 __func__, cmd);
+		WRITE_ONCE(mt->wait_resp, false);
+	}
+
+	if (locked)
+		mutex_unlock(&mt->resp_lock);
+
 	return err;
+}
+
+static int xone_mt76_send_command(struct xone_mt76 *mt, struct sk_buff *skb,
+				  enum mt76_mcu_cmd cmd)
+{
+	return __xone_mt76_send_command(mt, skb, cmd, true);
 }
 
 static int xone_mt76_send_wlan(struct xone_mt76 *mt, struct sk_buff *skb)
@@ -268,7 +336,9 @@ static int xone_mt76_select_function(struct xone_mt76 *mt,
 	put_unaligned_le32(func, skb_put(skb, sizeof(u32)));
 	put_unaligned_le32(val, skb_put(skb, sizeof(u32)));
 
-	return xone_mt76_send_command(mt, skb, MT_CMD_FUN_SET_OP);
+	/* selects where responses go, so don't wait for one (like mt76) */
+	return __xone_mt76_send_command(mt, skb, MT_CMD_FUN_SET_OP,
+					func != MT_Q_SELECT);
 }
 
 static int xone_mt76_load_cr(struct xone_mt76 *mt, enum mt76_mcu_cr_mode mode)
@@ -1036,7 +1106,7 @@ static int xone_mt76_clear_keys(struct xone_mt76 *mt)
 	return xone_mt76_clear_range(mt, MT_SKEY_MODE_BASE_1, 4 * 4);
 }
 
-int xone_mt76_init_radio(struct xone_mt76 *mt)
+static int __xone_mt76_init_radio(struct xone_mt76 *mt)
 {
 	int err;
 
@@ -1110,6 +1180,22 @@ int xone_mt76_init_radio(struct xone_mt76 *mt)
 		return err;
 
 	return xone_mt76_set_pairing(mt, false);
+}
+
+int xone_mt76_init_radio(struct xone_mt76 *mt)
+{
+	int err;
+
+	/*
+	 * Initialization sends over a hundred commands in a row, including
+	 * the calibrations, so wait for each one to be run (see
+	 * xone_mt76_send_command()).
+	 */
+	WRITE_ONCE(mt->wait_resp, true);
+	err = __xone_mt76_init_radio(mt);
+	WRITE_ONCE(mt->wait_resp, false);
+
+	return err;
 }
 
 int xone_mt76_suspend_radio(struct xone_mt76 *mt)

@@ -936,6 +936,7 @@ static int xone_dongle_process_message(struct xone_dongle *dongle,
 {
 	enum mt76_dma_msg_port port;
 	u32 info;
+	u8 seq, evt;
 
 	/* command header + trailer */
 	if (skb->len < MT_CMD_HDR_LEN * 2)
@@ -944,8 +945,21 @@ static int xone_dongle_process_message(struct xone_dongle *dongle,
 	info = get_unaligned_le32(skb->data);
 	port = FIELD_GET(MT_RX_FCE_INFO_D_PORT, info);
 
-	/* ignore command reponses */
-	if (FIELD_GET(MT_RX_FCE_INFO_CMD_SEQ, info) == 0x01)
+	seq = FIELD_GET(MT_RX_FCE_INFO_CMD_SEQ, info);
+	evt = FIELD_GET(MT_RX_FCE_INFO_EVT_TYPE, info);
+
+	/* response to a command sent with a sequence number */
+	if (port == MT_CPU_RX_PORT && seq && evt <= XONE_MT_EVT_CMD_RETRY) {
+		if (evt != XONE_MT_EVT_CMD_DONE)
+			dev_dbg(dongle->mt.dev, "%s: response %u: event %u\n",
+				__func__, seq, evt);
+
+		xone_mt76_handle_response(&dongle->mt, seq);
+		return 0;
+	}
+
+	/* ignore other messages with sequence number 1 */
+	if (seq == 0x01)
 		return 0;
 
 	/* remove header + trailer */
@@ -1337,6 +1351,7 @@ static int xone_dongle_probe(struct usb_interface *intf,
 
 	dongle->mt.dev = &intf->dev;
 	dongle->mt.udev = interface_to_usbdev(intf);
+	xone_mt76_init(&dongle->mt);
 
 	dongle->vendor = id->idVendor;
 	dongle->product = id->idProduct;

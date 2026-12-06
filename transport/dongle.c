@@ -31,6 +31,10 @@ module_param_named(fw_override, fw_override_pid, ushort, 0600);
 #define XONE_DONGLE_MAX_CLIENTS 16
 
 #define XONE_DONGLE_PAIRING_TIMEOUT 60 // seconds
+/* a client that hasn't sent any GIP data by now is considered dead */
+#define XONE_DONGLE_HANDSHAKE_TIMEOUT msecs_to_jiffies(30000)
+/* how long a slot freed behind the chip's back is preferably not reused */
+#define XONE_DONGLE_REAP_QUARANTINE msecs_to_jiffies(1000)
 #define XONE_DONGLE_PAIR_SCAN_INTERVAL msecs_to_jiffies(2000)
 #define XONE_DONGLE_PWR_OFF_TIMEOUT msecs_to_jiffies(5000)
 #define XONE_DONGLE_FW_REQ_TIMEOUT_MS 3000
@@ -64,6 +68,11 @@ struct xone_dongle_client {
 	u8 wcid;
 	u8 address[ETH_ALEN];
 	bool encryption_enabled;
+	unsigned long associated_at;
+	/* the GIP parser created state, i.e. the handshake has started */
+	bool gip_started;
+	/* tells this association apart from later ones in the same slot */
+	u32 assoc_id;
 
 	struct gip_adapter *adapter;
 };
@@ -82,6 +91,8 @@ struct xone_dongle_event {
 	struct xone_dongle *dongle;
 	u8 address[ETH_ALEN];
 	u8 wcid;
+	/* client the event was queued for, 0 if none */
+	u32 assoc_id;
 
 	struct work_struct work;
 };
@@ -98,6 +109,7 @@ struct xone_dongle {
 	struct mutex pairing_lock;
 	struct delayed_work pairing_work;
 	struct delayed_work pairing_scan_work;
+	struct delayed_work handshake_work;
 	bool pairing;
 	unsigned long last_wlan_rx;
 	u8 pairing_scan_idx;
@@ -106,6 +118,10 @@ struct xone_dongle {
 	spinlock_t clients_lock;
 	struct xone_dongle_client *clients[XONE_DONGLE_MAX_CLIENTS];
 	atomic_t client_count;
+	u32 last_assoc_id;
+	/* slots freed behind the chip's back, see xone_dongle_slot_reaped() */
+	DECLARE_BITMAP(reaped, XONE_DONGLE_MAX_CLIENTS);
+	unsigned long reaped_at[XONE_DONGLE_MAX_CLIENTS];
 	wait_queue_head_t disconnect_wait;
 
 	struct workqueue_struct *event_wq;
@@ -494,16 +510,54 @@ static struct attribute *xone_dongle_attrs[] = {
 };
 ATTRIBUTE_GROUPS(xone_dongle);
 
+/*
+ * A slot that was freed without the chip reporting the client gone (by the
+ * handshake check, or after a failed association) isn't reused for a short
+ * while if another slot is free. The chip only learns about the removal from
+ * a command that isn't acknowledged, so it may still report a loss of the old
+ * client. Such an event carries only the WCID: if the slot had been reused in
+ * the meantime, it would be taken for a loss of the new client. This narrows
+ * that window, assuming the chip reports any such loss soon after the
+ * removal; the IN URBs are always submitted, so it then arrives promptly.
+ * Called from event_wq only, like everything that sets the bits.
+ */
+static bool xone_dongle_slot_reaped(struct xone_dongle *dongle, int i)
+{
+	unsigned long reaped_at = dongle->reaped_at[i];
+
+	if (!test_bit(i, dongle->reaped))
+		return false;
+
+	if (time_in_range(jiffies, reaped_at,
+			  reaped_at + XONE_DONGLE_REAP_QUARANTINE))
+		return true;
+
+	__clear_bit(i, dongle->reaped);
+	return false;
+}
+
+static void xone_dongle_mark_reaped(struct xone_dongle *dongle, int i)
+{
+	/* from when the chip may have seen the removal */
+	dongle->reaped_at[i] = jiffies;
+	__set_bit(i, dongle->reaped);
+}
+
 static struct xone_dongle_client *
 xone_dongle_create_client(struct xone_dongle *dongle, u8 *addr)
 {
 	struct xone_dongle_client *client;
 	int i, err;
 
-	/* find free WCID */
+	/* find free WCID, preferably one that wasn't freed just now */
 	for (i = 0; i < XONE_DONGLE_MAX_CLIENTS; i++)
-		if (!dongle->clients[i])
+		if (!dongle->clients[i] && !xone_dongle_slot_reaped(dongle, i))
 			break;
+
+	if (i == XONE_DONGLE_MAX_CLIENTS)
+		for (i = 0; i < XONE_DONGLE_MAX_CLIENTS; i++)
+			if (!dongle->clients[i])
+				break;
 
 	if (i == XONE_DONGLE_MAX_CLIENTS)
 		return ERR_PTR(-ENOSPC);
@@ -529,6 +583,116 @@ xone_dongle_create_client(struct xone_dongle *dongle, u8 *addr)
 	return client;
 }
 
+/* tear down a client that has already been taken out of the clients array */
+static int xone_dongle_free_client(struct xone_dongle *dongle,
+				   struct xone_dongle_client *client)
+{
+	u8 wcid = client->wcid;
+	int err;
+
+	gip_destroy_adapter(client->adapter);
+	kfree(client);
+
+	err = xone_mt76_remove_client(&dongle->mt, wcid);
+	if (err)
+		dev_err(dongle->mt.dev, "%s: remove failed: %d\n", __func__,
+			err);
+
+	/* turn off LED if all clients have disconnected */
+	if (atomic_dec_and_test(&dongle->client_count) && !dongle->pairing)
+		err = xone_mt76_set_led_mode(&dongle->mt, XONE_MT_LED_OFF);
+
+	wake_up(&dongle->disconnect_wait);
+	return err;
+}
+
+/*
+ * A controller can associate and then never start the GIP handshake (e.g.
+ * the channel changed under it, or the dongle dropped its frames). Nothing
+ * ever removes such a half-open client: its slot stays occupied, which also
+ * freezes the pairing channel scan, so the controller can neither reconnect
+ * nor re-pair until the dongle is replugged. Drop clients for which the GIP
+ * parser hasn't created any state within the timeout; the controller then
+ * associates again from scratch.
+ *
+ * Only clients without any GIP state are dropped: encryption is not a usable
+ * completion signal (some devices skip authentication on purpose), and a
+ * client whose handshake has started is evidently alive, so it is left to
+ * the normal disconnect path. The check and the removal from the clients
+ * array happen under clients_lock, the same lock the RX path holds while it
+ * hands data to the client, so no data can reach a client after it has been
+ * picked for removal.
+ *
+ * This runs on the ordered event_wq, so it is serialized with the events
+ * that add and remove clients. Events queued for a client before it was
+ * dropped carry its assoc_id and are ignored once its slot is reused. Loss
+ * events the chip reports after the client was dropped can't be told apart
+ * that way, so the slot isn't reused right away if it can be helped
+ * (xone_dongle_slot_reaped()).
+ *
+ * Every path that stops the dongle must stop the producers of events (IN
+ * URBs, load_fw_work), flush event_wq and only then cancel this work, so
+ * that nothing can arm it again afterwards.
+ */
+static void xone_dongle_handshake_check(struct work_struct *work)
+{
+	struct xone_dongle *dongle = container_of(
+		to_delayed_work(work), typeof(*dongle), handshake_work);
+	struct xone_dongle_client *client;
+	unsigned long deadline, flags, next = 0, now = jiffies;
+	bool has_next = false;
+	int i;
+
+	if (dongle->fw_state != XONE_DONGLE_FW_STATE_READY)
+		return;
+
+	for (i = 0; i < XONE_DONGLE_MAX_CLIENTS; i++) {
+		spin_lock_irqsave(&dongle->clients_lock, flags);
+
+		client = dongle->clients[i];
+		if (!client || client->gip_started) {
+			spin_unlock_irqrestore(&dongle->clients_lock, flags);
+			continue;
+		}
+
+		deadline =
+			client->associated_at + XONE_DONGLE_HANDSHAKE_TIMEOUT;
+		if (time_before(now, deadline)) {
+			spin_unlock_irqrestore(&dongle->clients_lock, flags);
+			if (!has_next || time_before(deadline, next)) {
+				next = deadline;
+				has_next = true;
+			}
+			continue;
+		}
+
+		dongle->clients[i] = NULL;
+		spin_unlock_irqrestore(&dongle->clients_lock, flags);
+
+		dev_warn(
+			dongle->mt.dev,
+			"%s: wcid=%d never started the handshake, dropping it\n",
+			__func__, client->wcid);
+		xone_dongle_free_client(dongle, client);
+		xone_dongle_mark_reaped(dongle, i);
+	}
+
+	if (!has_next)
+		return;
+
+	/* removing clients can sleep, so look at the clock again */
+	now = jiffies;
+	queue_delayed_work(dongle->event_wq, &dongle->handshake_work,
+			   time_after(next, now) ? next - now : 0);
+}
+
+/* look at the clients again once the dongle is running after a stop */
+static void xone_dongle_restart_handshake_check(struct xone_dongle *dongle)
+{
+	if (atomic_read(&dongle->client_count) > 0)
+		mod_delayed_work(dongle->event_wq, &dongle->handshake_work, 0);
+}
+
 static int xone_dongle_add_client(struct xone_dongle *dongle, u8 *addr)
 {
 	struct xone_dongle_client *client;
@@ -545,42 +709,69 @@ static int xone_dongle_add_client(struct xone_dongle *dongle, u8 *addr)
 	if (IS_ERR(client))
 		return PTR_ERR(client);
 
-	err = xone_mt76_associate_client(&dongle->mt, client->wcid, addr);
-	if (err)
-		goto err_free_client;
+	client->associated_at = jiffies;
 
-	if (!dongle->pairing) {
-		err = xone_mt76_set_led_mode(&dongle->mt, XONE_MT_LED_ON);
-		if (err)
-			goto err_free_client;
-	}
+	/* 0 means no client */
+	if (!++dongle->last_assoc_id)
+		dongle->last_assoc_id = 1;
+	client->assoc_id = dongle->last_assoc_id;
 
-	dev_dbg(dongle->mt.dev, "%s: wcid=%d, address=%pM\n",
-		__func__, client->wcid, addr);
-
+	/*
+	 * Publish the client before the chip learns its WCID: from then on
+	 * the chip can report a disassociation or loss for it, and the RX
+	 * path drops events for empty slots.
+	 */
 	spin_lock_irqsave(&dongle->clients_lock, flags);
 	dongle->clients[client->wcid - 1] = client;
 	spin_unlock_irqrestore(&dongle->clients_lock, flags);
 
+	err = xone_mt76_associate_client(&dongle->mt, client->wcid, addr);
+	if (err)
+		goto err_free_client;
+
 	atomic_inc(&dongle->client_count);
+
+	/* not fatal, the client is associated already */
+	if (!dongle->pairing &&
+	    xone_mt76_set_led_mode(&dongle->mt, XONE_MT_LED_ON))
+		dev_err(dongle->mt.dev, "%s: failed to turn on LED\n",
+			__func__);
+
+	dev_dbg(dongle->mt.dev, "%s: wcid=%d, address=%pM\n",
+		__func__, client->wcid, addr);
+
+	/*
+	 * Don't move a check that is already pending: it belongs to an older
+	 * client with an earlier deadline, and it reschedules itself for the
+	 * later ones.
+	 */
+	queue_delayed_work(dongle->event_wq, &dongle->handshake_work,
+			   XONE_DONGLE_HANDSHAKE_TIMEOUT);
 
 	return 0;
 
 err_free_client:
+	spin_lock_irqsave(&dongle->clients_lock, flags);
+	dongle->clients[client->wcid - 1] = NULL;
+	spin_unlock_irqrestore(&dongle->clients_lock, flags);
+
+	/* the chip may have learned the WCID before the failure */
+	xone_dongle_mark_reaped(dongle, client->wcid - 1);
 	gip_destroy_adapter(client->adapter);
 	kfree(client);
 
 	return err;
 }
 
-static int xone_dongle_remove_client(struct xone_dongle *dongle, u8 wcid)
+static int xone_dongle_remove_client(struct xone_dongle *dongle, u8 wcid,
+				     u32 assoc_id)
 {
 	struct xone_dongle_client *client;
-	int err;
 	unsigned long flags;
 
+	/* the slot may have been freed and reused since the event was queued */
 	client = dongle->clients[wcid - 1];
-	if (!client)
+	if (!client || client->assoc_id != assoc_id)
 		return 0;
 
 	dev_dbg(dongle->mt.dev, "%s: wcid=%d, address=%pM\n",
@@ -590,20 +781,7 @@ static int xone_dongle_remove_client(struct xone_dongle *dongle, u8 wcid)
 	dongle->clients[wcid - 1] = NULL;
 	spin_unlock_irqrestore(&dongle->clients_lock, flags);
 
-	gip_destroy_adapter(client->adapter);
-	kfree(client);
-
-	err = xone_mt76_remove_client(&dongle->mt, wcid);
-	if (err)
-		dev_err(dongle->mt.dev, "%s: remove failed: %d\n",
-			__func__, err);
-
-	/* turn off LED if all clients have disconnected */
-	if (atomic_dec_and_test(&dongle->client_count) && !dongle->pairing)
-		err = xone_mt76_set_led_mode(&dongle->mt, XONE_MT_LED_OFF);
-
-	wake_up(&dongle->disconnect_wait);
-	return err;
+	return xone_dongle_free_client(dongle, client);
 }
 
 static int xone_dongle_pair_client(struct xone_dongle *dongle, u8 *addr)
@@ -620,15 +798,16 @@ static int xone_dongle_pair_client(struct xone_dongle *dongle, u8 *addr)
 }
 
 static int xone_dongle_enable_client_encryption(struct xone_dongle *dongle,
-						u8 wcid)
+						u8 wcid, u32 assoc_id)
 {
 	struct xone_dongle_client *client;
 	u8 data[] = { 0x00, 0x00 };
 	int err;
 
+	/* the slot may have been freed and reused since the event was queued */
 	client = dongle->clients[wcid - 1];
-	if (!client)
-		return -EINVAL;
+	if (!client || client->assoc_id != assoc_id)
+		return 0;
 
 	dev_dbg(dongle->mt.dev, "%s: wcid=%d, address=%pM\n",
 		__func__, wcid, client->address);
@@ -662,7 +841,8 @@ static void xone_dongle_handle_event(struct work_struct *work)
 		break;
 	case XONE_DONGLE_EVT_REMOVE_CLIENT:
 		pr_debug("%s: XONE_DONGLE_EVT_REMOVE_CLIENT", __func__);
-		err = xone_dongle_remove_client(evt->dongle, evt->wcid);
+		err = xone_dongle_remove_client(evt->dongle, evt->wcid,
+						evt->assoc_id);
 		break;
 	case XONE_DONGLE_EVT_PAIR_CLIENT:
 		pr_debug("%s: XONE_DONGLE_EVT_PAIR_CLIENT", __func__);
@@ -674,8 +854,8 @@ static void xone_dongle_handle_event(struct work_struct *work)
 		break;
 	case XONE_DONGLE_EVT_ENABLE_ENCRYPTION:
 		pr_debug("%s: XONE_DONGLE_EVT_ENABLE_ENCRYPTION", __func__);
-		err = xone_dongle_enable_client_encryption(evt->dongle,
-							   evt->wcid);
+		err = xone_dongle_enable_client_encryption(
+			evt->dongle, evt->wcid, evt->assoc_id);
 		break;
 	}
 
@@ -704,8 +884,46 @@ xone_dongle_alloc_event(struct xone_dongle *dongle,
 	return evt;
 }
 
+/*
+ * Events that act on a client by WCID carry the identity of the client that
+ * held the slot when they were queued. The handshake check frees slots from
+ * the event workqueue, so by the time such an event runs, the slot may hold a
+ * newer client that the event must not touch. An event for an empty slot
+ * belongs to a client that is gone already: add_client() publishes a client
+ * before the chip learns its WCID. A frame from another sender than the
+ * client in the slot is stale as well.
+ */
+static u32 xone_dongle_get_assoc_id(struct xone_dongle *dongle, u8 wcid,
+				    u8 *addr)
+{
+	struct xone_dongle_client *client;
+	unsigned long flags;
+	u32 assoc_id = 0;
+
+	spin_lock_irqsave(&dongle->clients_lock, flags);
+	client = dongle->clients[wcid - 1];
+	/* frames name their sender, chip events (addr == NULL) don't */
+	if (client && (!addr || ether_addr_equal(client->address, addr)))
+		assoc_id = client->assoc_id;
+	spin_unlock_irqrestore(&dongle->clients_lock, flags);
+
+	return assoc_id;
+}
+
+/* the parser creates a gip_client only for a packet whose header decodes */
+static bool xone_dongle_has_gip_state(struct gip_adapter *adap)
+{
+	int i;
+
+	for (i = 0; i < GIP_MAX_CLIENTS; i++)
+		if (adap->clients[i])
+			return true;
+
+	return false;
+}
+
 static int xone_dongle_handle_qos_data(struct xone_dongle *dongle,
-				       struct sk_buff *skb, u8 wcid)
+				       struct sk_buff *skb, u8 wcid, u8 *addr)
 {
 	struct xone_dongle_client *client;
 	int err = 0;
@@ -717,7 +935,8 @@ static int xone_dongle_handle_qos_data(struct xone_dongle *dongle,
 	spin_lock_irqsave(&dongle->clients_lock, flags);
 
 	client = dongle->clients[wcid - 1];
-	if (client) {
+	/* data left over from a previous client in this slot isn't ours */
+	if (client && ether_addr_equal(client->address, addr)) {
 		/*
 		 * Active data traffic is the strongest signal that we are on
 		 * the right channel. Refresh last_wlan_rx so the pairing scan
@@ -727,6 +946,10 @@ static int xone_dongle_handle_qos_data(struct xone_dongle *dongle,
 		if (dongle->pairing)
 			dongle->last_wlan_rx = jiffies;
 		err = gip_process_buffer(client->adapter, skb->data, skb->len);
+		/* even if a later packet in the buffer failed to parse */
+		if (!client->gip_started)
+			client->gip_started =
+				xone_dongle_has_gip_state(client->adapter);
 	}
 
 	spin_unlock_irqrestore(&dongle->clients_lock, flags);
@@ -753,11 +976,16 @@ static int xone_dongle_handle_association(struct xone_dongle *dongle, u8 *addr)
 }
 
 static int xone_dongle_handle_disassociation(struct xone_dongle *dongle,
-					     u8 wcid)
+					     u8 wcid, u8 *addr)
 {
 	struct xone_dongle_event *evt;
+	u32 assoc_id;
 
 	if (!wcid || wcid > XONE_DONGLE_MAX_CLIENTS)
+		return 0;
+
+	assoc_id = xone_dongle_get_assoc_id(dongle, wcid, addr);
+	if (!assoc_id)
 		return 0;
 
 	evt = xone_dongle_alloc_event(dongle, XONE_DONGLE_EVT_REMOVE_CLIENT);
@@ -765,6 +993,7 @@ static int xone_dongle_handle_disassociation(struct xone_dongle *dongle,
 		return -ENOMEM;
 
 	evt->wcid = wcid;
+	evt->assoc_id = assoc_id;
 
 	queue_work(dongle->event_wq, &evt->work);
 
@@ -777,6 +1006,7 @@ static int xone_dongle_handle_client_command(struct xone_dongle *dongle,
 {
 	struct xone_dongle_event *evt;
 	enum xone_dongle_event_type evt_type;
+	u32 assoc_id = 0;
 
 	if (skb->len < 2 || skb->data[0] != XONE_MT_WLAN_RESERVED)
 		return -EINVAL;
@@ -792,6 +1022,10 @@ static int xone_dongle_handle_client_command(struct xone_dongle *dongle,
 		if (!wcid || wcid > XONE_DONGLE_MAX_CLIENTS)
 			return -EINVAL;
 
+		assoc_id = xone_dongle_get_assoc_id(dongle, wcid, addr);
+		if (!assoc_id)
+			return 0;
+
 		evt_type = XONE_DONGLE_EVT_ENABLE_ENCRYPTION;
 		break;
 	default:
@@ -803,6 +1037,7 @@ static int xone_dongle_handle_client_command(struct xone_dongle *dongle,
 		return -ENOMEM;
 
 	evt->wcid = wcid;
+	evt->assoc_id = assoc_id;
 	memcpy(evt->address, addr, ETH_ALEN);
 
 	queue_work(dongle->event_wq, &evt->work);
@@ -846,7 +1081,7 @@ static int xone_dongle_handle_loss(struct xone_dongle *dongle,
 
 	dev_dbg(dongle->mt.dev, "%s: wcid=%d\n", __func__, wcid);
 
-	return xone_dongle_handle_disassociation(dongle, wcid);
+	return xone_dongle_handle_disassociation(dongle, wcid, NULL);
 }
 
 static int xone_dongle_process_frame(struct xone_dongle *dongle,
@@ -866,7 +1101,8 @@ static int xone_dongle_process_frame(struct xone_dongle *dongle,
 
 	switch (type & (IEEE80211_FCTL_FTYPE | IEEE80211_FCTL_STYPE)) {
 	case IEEE80211_FTYPE_DATA | IEEE80211_STYPE_QOS_DATA:
-		return xone_dongle_handle_qos_data(dongle, skb, wcid);
+		return xone_dongle_handle_qos_data(dongle, skb, wcid,
+						   hdr->addr2);
 	case IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ASSOC_REQ:
 		/*
 		 * The channel scan can trigger spurious association frames
@@ -887,7 +1123,8 @@ static int xone_dongle_process_frame(struct xone_dongle *dongle,
 
 		return xone_dongle_handle_association(dongle, hdr->addr2);
 	case IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_DISASSOC:
-		return xone_dongle_handle_disassociation(dongle, wcid);
+		return xone_dongle_handle_disassociation(dongle, wcid,
+							 hdr->addr2);
 	case IEEE80211_FTYPE_MGMT | XONE_MT_WLAN_RESERVED:
 		return xone_dongle_handle_client_command(dongle, skb, wcid,
 							 hdr->addr2);
@@ -1246,6 +1483,8 @@ static void xone_dongle_fw_load(struct work_struct *work)
 	if (err)
 		dev_err(mt->dev, "%s: enable pairing failed: %d\n",
 			__func__, err);
+
+	xone_dongle_restart_handshake_check(dongle);
 }
 
 static int xone_dongle_init(struct xone_dongle *dongle)
@@ -1254,6 +1493,9 @@ static int xone_dongle_init(struct xone_dongle *dongle)
 	init_usb_anchor(&dongle->urbs_out_busy);
 	init_usb_anchor(&dongle->urbs_in_idle);
 	init_usb_anchor(&dongle->urbs_in_busy);
+
+	/* the chip starts over, so it can't report anything stale */
+	bitmap_zero(dongle->reaped, XONE_DONGLE_MAX_CLIENTS);
 
 	dongle->fw_state = XONE_DONGLE_FW_STATE_PENDING;
 	schedule_work(&dongle->load_fw_work);
@@ -1311,6 +1553,11 @@ static void xone_dongle_destroy(struct xone_dongle *dongle)
 	usb_kill_anchored_urbs(&dongle->urbs_in_busy);
 	/* cancel fw load before destroying workqueues to avoid use-after-free */
 	cancel_work_sync(&dongle->load_fw_work);
+	/* fw load may have submitted new IN URBs before it was cancelled */
+	usb_kill_anchored_urbs(&dongle->urbs_in_busy);
+	/* let pending events (which can arm the check) finish, then cancel it */
+	flush_workqueue(dongle->event_wq);
+	cancel_delayed_work_sync(&dongle->handshake_work);
 	destroy_workqueue(dongle->event_wq);
 	cancel_delayed_work_sync(&dongle->pairing_work);
 	cancel_delayed_work_sync(&dongle->pairing_scan_work);
@@ -1363,6 +1610,7 @@ static int xone_dongle_probe(struct usb_interface *intf,
 	mutex_init(&dongle->pairing_lock);
 	INIT_DELAYED_WORK(&dongle->pairing_work, xone_dongle_pairing_timeout);
 	INIT_DELAYED_WORK(&dongle->pairing_scan_work, xone_dongle_pairing_scan);
+	INIT_DELAYED_WORK(&dongle->handshake_work, xone_dongle_handshake_check);
 	INIT_WORK(&dongle->load_fw_work, xone_dongle_fw_load);
 	spin_lock_init(&dongle->clients_lock);
 	init_waitqueue_head(&dongle->disconnect_wait);
@@ -1442,6 +1690,9 @@ static int xone_dongle_suspend(struct usb_interface *intf, pm_message_t message)
 			__func__, err);
 
 	usb_kill_anchored_urbs(&dongle->urbs_in_busy);
+	/* pending events may still need the OUT URBs */
+	flush_workqueue(dongle->event_wq);
+	cancel_delayed_work_sync(&dongle->handshake_work);
 	usb_kill_anchored_urbs(&dongle->urbs_out_busy);
 	cancel_delayed_work_sync(&dongle->pairing_work);
 	cancel_delayed_work_sync(&dongle->pairing_scan_work);
@@ -1480,7 +1731,13 @@ static int xone_dongle_resume(struct usb_interface *intf)
 	}
 
 	msleep(1000);
-	return xone_mt76_resume_radio(&dongle->mt);
+	err = xone_mt76_resume_radio(&dongle->mt);
+	if (err)
+		return err;
+
+	xone_dongle_restart_handshake_check(dongle);
+
+	return 0;
 }
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
@@ -1520,9 +1777,13 @@ static int xone_dongle_pre_reset(struct usb_interface *intf)
 	if (dongle->fw_state != XONE_DONGLE_FW_STATE_READY)
 		dongle->fw_state = XONE_DONGLE_FW_STATE_STOP_LOADING;
 
+	/* fw load arms the handshake check and pairing when it finishes */
+	cancel_work_sync(&dongle->load_fw_work);
+	usb_kill_anchored_urbs(&dongle->urbs_in_busy);
+	flush_workqueue(dongle->event_wq);
+	cancel_delayed_work_sync(&dongle->handshake_work);
 	cancel_delayed_work_sync(&dongle->pairing_work);
 	cancel_delayed_work_sync(&dongle->pairing_scan_work);
-	usb_kill_anchored_urbs(&dongle->urbs_in_busy);
 	usb_kill_anchored_urbs(&dongle->urbs_out_busy);
 
 	while ((urb = usb_get_from_anchor(&dongle->urbs_out_idle)))
@@ -1580,6 +1841,13 @@ static int xone_dongle_reset_resume(struct usb_interface *intf)
 	 * new URBs before cancel_work_sync returned, kill them now.
 	 */
 	usb_kill_anchored_urbs(&dongle->urbs_in_busy);
+	/*
+	 * Cancel the handshake check before draining: its timer can't queue
+	 * work on a draining workqueue, and it must not remove a client while
+	 * the loop below destroys them.
+	 */
+	flush_workqueue(dongle->event_wq);
+	cancel_delayed_work_sync(&dongle->handshake_work);
 	drain_workqueue(dongle->event_wq);
 	cancel_delayed_work_sync(&dongle->pairing_work);
 	cancel_delayed_work_sync(&dongle->pairing_scan_work);

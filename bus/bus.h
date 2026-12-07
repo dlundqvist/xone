@@ -8,6 +8,8 @@
 #include <linux/types.h>
 #include <linux/device.h>
 #include <linux/semaphore.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
 
 #include "protocol.h"
 
@@ -72,6 +74,14 @@ struct gip_client {
 
 	struct gip_chunk_buffer *chunk_buf_out;
 	struct gip_chunk_buffer *chunk_buf_in;
+
+	/* see gip_process_pkt_chunked() */
+	spinlock_t chunk_ack_lock;
+	struct delayed_work work_chunk_ack;
+	struct gip_header chunk_ack;
+	unsigned long chunk_ack_due;
+	bool chunk_ack_pending;
+	u8 chunk_ack_retries;
 	struct gip_hardware hardware;
 
 	struct gip_info_element *client_commands;

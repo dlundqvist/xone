@@ -736,6 +736,7 @@ static int xone_mt76_evaluate_channels(struct xone_mt76 *mt)
 	int i, err, pow = 0;
 
 	mt->channel = NULL;
+	mt->home_channel = NULL;
 
 	memcpy(mt->channels, xone_mt76_channels, sizeof(xone_mt76_channels));
 
@@ -801,6 +802,7 @@ static int xone_mt76_init_channels(struct xone_mt76 *mt)
 		return err;
 
 	mt->channel->scan = false;
+	mt->home_channel = mt->channel;
 
 	err = xone_mt76_switch_channel(mt, mt->channel);
 	if (err)

@@ -35,6 +35,8 @@ module_param_named(fw_override, fw_override_pid, ushort, 0600);
 #define XONE_DONGLE_HANDSHAKE_TIMEOUT msecs_to_jiffies(30000)
 /* how long a slot freed behind the chip's back is preferably not reused */
 #define XONE_DONGLE_REAP_QUARANTINE msecs_to_jiffies(1000)
+/* an association repeated sooner than this may just be a retransmission */
+#define XONE_DONGLE_REASSOC_MIN_AGE msecs_to_jiffies(1000)
 #define XONE_DONGLE_PAIR_SCAN_INTERVAL msecs_to_jiffies(2000)
 #define XONE_DONGLE_PWR_OFF_TIMEOUT msecs_to_jiffies(5000)
 #define XONE_DONGLE_FW_REQ_TIMEOUT_MS 3000
@@ -693,6 +695,41 @@ static void xone_dongle_restart_handshake_check(struct xone_dongle *dongle)
 		mod_delayed_work(dongle->event_wq, &dongle->handshake_work, 0);
 }
 
+/*
+ * A controller that associates again while it has a slot has given up on
+ * that association. If it never started the handshake on it, the slot is of
+ * no use, and the controller keeps associating until the handshake check
+ * drops the client. Drop it right away instead, like the check would, so
+ * that the new association gets a fresh slot.
+ */
+static bool xone_dongle_drop_abandoned_client(struct xone_dongle *dongle,
+					      int i)
+{
+	struct xone_dongle_client *client;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dongle->clients_lock, flags);
+
+	client = dongle->clients[i];
+	if (client->gip_started ||
+	    time_before(jiffies,
+			client->associated_at + XONE_DONGLE_REASSOC_MIN_AGE)) {
+		spin_unlock_irqrestore(&dongle->clients_lock, flags);
+		return false;
+	}
+
+	dongle->clients[i] = NULL;
+	spin_unlock_irqrestore(&dongle->clients_lock, flags);
+
+	dev_warn(dongle->mt.dev,
+		 "%s: wcid=%d associated again before starting the handshake, dropping it\n",
+		 __func__, client->wcid);
+	xone_dongle_free_client(dongle, client);
+	xone_dongle_mark_reaped(dongle, i);
+
+	return true;
+}
+
 static int xone_dongle_add_client(struct xone_dongle *dongle, u8 *addr)
 {
 	struct xone_dongle_client *client;
@@ -700,10 +737,16 @@ static int xone_dongle_add_client(struct xone_dongle *dongle, u8 *addr)
 	unsigned long flags;
 
 	/* reject duplicate: controller already has a WCID slot */
-	for (i = 0; i < XONE_DONGLE_MAX_CLIENTS; i++)
-		if (dongle->clients[i] &&
-		    ether_addr_equal(dongle->clients[i]->address, addr))
+	for (i = 0; i < XONE_DONGLE_MAX_CLIENTS; i++) {
+		if (!dongle->clients[i] ||
+		    !ether_addr_equal(dongle->clients[i]->address, addr))
+			continue;
+
+		if (!xone_dongle_drop_abandoned_client(dongle, i))
 			return 0;
+
+		break;
+	}
 
 	client = xone_dongle_create_client(dongle, addr);
 	if (IS_ERR(client))

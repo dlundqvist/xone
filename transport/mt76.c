@@ -575,6 +575,55 @@ static int xone_mt76_reset_firmware(struct xone_mt76 *mt)
 	return 0;
 }
 
+/*
+ * A multiple of the endpoints' max packet size: a larger transfer is just
+ * read out in several parts.
+ */
+#define XONE_MT_DRAIN_LEN 0x1000
+#define XONE_MT_DRAIN_TIMEOUT msecs_to_jiffies(250)
+
+static int xone_mt76_drain_endpoint(struct xone_mt76 *mt, u8 ep, void *buf)
+{
+	unsigned long end = jiffies + XONE_MT_DRAIN_TIMEOUT;
+	int len, err, total = 0;
+
+	/* until nothing has come for 20 ms, but not forever */
+	do {
+		len = 0;
+		err = usb_bulk_msg(mt->udev, usb_rcvbulkpipe(mt->udev, ep), buf,
+				   XONE_MT_DRAIN_LEN, &len, 20);
+		total += len;
+	} while (!err && time_before(jiffies, end));
+
+	return total;
+}
+
+/*
+ * The radio may still be on from the previous session, receiving from its
+ * controllers, and nothing has read the IN endpoints since. Resetting the
+ * MCU in that state can stall the firmware upload, so stop the MAC and read
+ * out what's left before the reset.
+ */
+static void xone_mt76_quiesce(struct xone_mt76 *mt)
+{
+	void *buf;
+	int len;
+
+	xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
+	msleep(20);
+
+	buf = kmalloc(XONE_MT_DRAIN_LEN, GFP_KERNEL);
+	if (!buf)
+		return;
+
+	len = xone_mt76_drain_endpoint(mt, XONE_MT_EP_IN_WLAN, buf);
+	len += xone_mt76_drain_endpoint(mt, XONE_MT_EP_IN_CMD, buf);
+	kfree(buf);
+
+	if (len)
+		dev_dbg(mt->dev, "%s: read out %d bytes\n", __func__, len);
+}
+
 int xone_mt76_load_firmware(struct xone_mt76 *mt, const struct firmware *fw)
 {
 	u32 val;
@@ -582,6 +631,7 @@ int xone_mt76_load_firmware(struct xone_mt76 *mt, const struct firmware *fw)
 
 	if (xone_mt76_read_register(mt, MT_FCE_DMA_ADDR | MT_VEND_TYPE_CFG)) {
 		dev_dbg(mt->dev, "%s: resetting firmware...\n", __func__);
+		xone_mt76_quiesce(mt);
 		err = xone_mt76_reset_firmware(mt);
 		if (err)
 			return err;

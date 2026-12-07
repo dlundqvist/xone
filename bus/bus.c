@@ -242,6 +242,8 @@ void gip_destroy_adapter(struct gip_adapter *adap)
 		if (!client)
 			continue;
 
+		cancel_delayed_work_sync(&client->work_chunk_ack);
+
 		if (device_is_registered(&client->dev))
 			device_unregister(&client->dev);
 		else
@@ -293,6 +295,8 @@ static void gip_unregister_client(struct work_struct *work)
 	struct gip_client *client = container_of(work, typeof(*client),
 						 work_unregister);
 
+	cancel_delayed_work_sync(&client->work_chunk_ack);
+
 	if (!device_is_registered(&client->dev)) {
 		gip_free_unregistered_client(client);
 		return;
@@ -319,6 +323,8 @@ struct gip_client *gip_get_client(struct gip_adapter *adap, u8 id)
 	sema_init(&client->drv_lock, 1);
 	INIT_WORK(&client->work_register, gip_register_client);
 	INIT_WORK(&client->work_unregister, gip_unregister_client);
+	spin_lock_init(&client->chunk_ack_lock);
+	INIT_DELAYED_WORK(&client->work_chunk_ack, gip_resend_chunk_ack);
 
 	adap->clients[id] = client;
 

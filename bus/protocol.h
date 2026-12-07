@@ -145,3 +145,4 @@ int gip_init_audio_out(struct gip_client *client);
 void gip_disable_audio(struct gip_client *client);
 
 int gip_process_buffer(struct gip_adapter *adap, void *data, int len);
+void gip_resend_chunk_ack(struct work_struct *work);

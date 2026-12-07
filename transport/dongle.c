@@ -1696,11 +1696,17 @@ static void xone_dongle_disconnect(struct usb_interface *intf)
 
 	device_remove_groups(&intf->dev, xone_dongle_groups);
 
-	/* can fail during USB device removal */
-	err = xone_dongle_power_off_clients(dongle);
-	if (err)
-		dev_dbg(dongle->mt.dev, "%s: power off failed: %d\n",
-			__func__, err);
+	/*
+	 * If the dongle was unplugged, the clients can't be told to power off,
+	 * and waiting for them to disconnect would block the hub for
+	 * XONE_DONGLE_PWR_OFF_TIMEOUT.
+	 */
+	if (dongle->mt.udev->state != USB_STATE_NOTATTACHED) {
+		err = xone_dongle_power_off_clients(dongle);
+		if (err)
+			dev_dbg(dongle->mt.dev, "%s: power off failed: %d\n",
+				__func__, err);
+	}
 
 	xone_dongle_destroy(dongle);
 	usb_set_intfdata(intf, NULL);

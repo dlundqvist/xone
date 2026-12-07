@@ -13,6 +13,7 @@
 #include <linux/firmware.h>
 #include <linux/kernel.h>
 #include <linux/workqueue.h>
+#include <linux/ktime.h>
 #include <net/cfg80211.h>
 
 #include "mt76.h"
@@ -35,6 +36,8 @@ module_param_named(fw_override, fw_override_pid, ushort, 0600);
 #define XONE_DONGLE_HANDSHAKE_TIMEOUT msecs_to_jiffies(30000)
 /* how long a slot freed behind the chip's back is preferably not reused */
 #define XONE_DONGLE_REAP_QUARANTINE msecs_to_jiffies(1000)
+/* how long associations are ignored after the radio starts */
+#define XONE_DONGLE_ASSOC_SETTLE_MS 1000
 /* an association repeated sooner than this may just be a retransmission */
 #define XONE_DONGLE_REASSOC_MIN_AGE msecs_to_jiffies(1000)
 #define XONE_DONGLE_PAIR_SCAN_INTERVAL msecs_to_jiffies(2000)
@@ -114,6 +117,8 @@ struct xone_dongle {
 	struct delayed_work handshake_work;
 	bool pairing;
 	unsigned long last_wlan_rx;
+	/* see xone_dongle_handle_association() */
+	atomic64_t assoc_ignore_until;
 	u8 pairing_scan_idx;
 
 	/* serializes access to clients array */
@@ -1000,9 +1005,35 @@ static int xone_dongle_handle_qos_data(struct xone_dongle *dongle,
 	return err;
 }
 
+static void xone_dongle_ignore_associations(struct xone_dongle *dongle)
+{
+	atomic64_set(&dongle->assoc_ignore_until, KTIME_MAX);
+}
+
+static void xone_dongle_accept_associations(struct xone_dongle *dongle)
+{
+	atomic64_set(&dongle->assoc_ignore_until,
+		     ktime_add_ms(ktime_get(), XONE_DONGLE_ASSOC_SETTLE_MS));
+}
+
 static int xone_dongle_handle_association(struct xone_dongle *dongle, u8 *addr)
 {
 	struct xone_dongle_event *evt;
+
+	/*
+	 * A controller that is already searching when the radio starts can
+	 * associate within a millisecond or so of the first beacon. It then
+	 * never starts the GIP handshake, and only associates again 7 to 8
+	 * seconds later. Don't answer requests while the radio starts and
+	 * for a second after: without a response, the controller tries again
+	 * a few hundred milliseconds later, and that association works.
+	 */
+	if (ktime_before(ktime_get(),
+			 atomic64_read(&dongle->assoc_ignore_until))) {
+		dev_dbg(dongle->mt.dev, "%s: radio just started, ignoring %pM\n",
+			__func__, addr);
+		return 0;
+	}
 
 	if (dongle->pairing)
 		dongle->last_wlan_rx = jiffies;
@@ -1427,6 +1458,9 @@ static void xone_dongle_fw_load(struct work_struct *work)
 	int err;
 	u16 fw_product = dongle->product;
 
+	/* until the radio is up, see xone_dongle_handle_association() */
+	xone_dongle_ignore_associations(dongle);
+
 	if (fw_override_pid) {
 		dev_info(mt->dev, "Firmware overriden with PID=0x%04x", fw_override_pid);
 		fw_product = fw_override_pid;
@@ -1505,6 +1539,7 @@ static void xone_dongle_fw_load(struct work_struct *work)
 		return;
 	}
 
+	xone_dongle_accept_associations(dongle);
 	dongle->fw_state = XONE_DONGLE_FW_STATE_READY;
 
 	device_wakeup_enable(&dongle->mt.udev->dev);
@@ -1768,6 +1803,7 @@ static int xone_dongle_resume(struct usb_interface *intf)
 		return 0;
 	}
 
+	xone_dongle_ignore_associations(dongle);
 	msleep(1500);
 
 	while ((urb = usb_get_from_anchor(&dongle->urbs_in_idle))) {
@@ -1781,6 +1817,7 @@ static int xone_dongle_resume(struct usb_interface *intf)
 
 	msleep(1000);
 	err = xone_mt76_resume_radio(&dongle->mt);
+	xone_dongle_accept_associations(dongle);
 	if (err)
 		return err;
 

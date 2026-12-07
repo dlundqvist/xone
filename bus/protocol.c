@@ -1257,14 +1257,14 @@ static int gip_handle_pkt_extended(struct gip_client *client, void *data,
 		return 1;
 	}
 
-	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
-
+	/*
+	 * Not under drv_lock: the serial number isn't passed to the driver,
+	 * and probe requests it while holding the lock, so the reply would be
+	 * dropped if it arrived before probe returns.
+	 */
 	client->serial.len = len - 2;
 	memcpy(client->serial.data, pkt->serial, client->serial.len);
 	client->serial.data[client->serial.len] = '\0';
-
-	up(&client->drv_lock);
 
 	gip_dbg(client, "%s: serial number length: %u\n", __func__,
 		client->serial.len);

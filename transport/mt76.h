@@ -67,6 +67,8 @@ struct xone_mt76 {
 
 	struct xone_mt76_channel channels[XONE_MT_NUM_CHANNELS];
 	struct xone_mt76_channel *channel;
+	/* starting channel picked by xone_mt76_init_channels() */
+	struct xone_mt76_channel *home_channel;
 
 	/* see __xone_mt76_send_command() */
 	bool wait_resp;

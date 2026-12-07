@@ -562,24 +562,66 @@ static int xone_mt76_send_firmware(struct xone_mt76 *mt,
 
 static int xone_mt76_reset_firmware(struct xone_mt76 *mt)
 {
-	u32 val;
 	int err;
 
-	/* apply power-on RF patch */
-	val = xone_mt76_read_register(mt, XONE_MT_RF_PATCH | MT_VEND_TYPE_CFG);
-	xone_mt76_write_register(mt, XONE_MT_RF_PATCH | MT_VEND_TYPE_CFG,
-				 val & ~BIT(19));
-
-	err = xone_mt76_load_ivb(mt);
+	err = usb_control_msg(mt->udev, usb_sndctrlpipe(mt->udev, 0),
+			      MT_VEND_DEV_MODE, USB_DIR_OUT | USB_TYPE_VENDOR,
+			      0x01, 0, NULL, 0, XONE_MT_USB_TIMEOUT);
 	if (err)
 		return err;
 
-	/* wait for reset */
-	if (!xone_mt76_poll(mt, MT_FCE_DMA_ADDR | MT_VEND_TYPE_CFG,
-			    0x80000000, 0x80000000))
-		return -ETIMEDOUT;
+	usleep_range(5000, 10000);
 
 	return 0;
+}
+
+/*
+ * A multiple of the endpoints' max packet size: a larger transfer is just
+ * read out in several parts.
+ */
+#define XONE_MT_DRAIN_LEN 0x1000
+#define XONE_MT_DRAIN_TIMEOUT msecs_to_jiffies(250)
+
+static int xone_mt76_drain_endpoint(struct xone_mt76 *mt, u8 ep, void *buf)
+{
+	unsigned long end = jiffies + XONE_MT_DRAIN_TIMEOUT;
+	int len, err, total = 0;
+
+	/* until nothing has come for 20 ms, but not forever */
+	do {
+		len = 0;
+		err = usb_bulk_msg(mt->udev, usb_rcvbulkpipe(mt->udev, ep), buf,
+				   XONE_MT_DRAIN_LEN, &len, 20);
+		total += len;
+	} while (!err && time_before(jiffies, end));
+
+	return total;
+}
+
+/*
+ * The radio may still be on from the previous session, receiving from its
+ * controllers, and nothing has read the IN endpoints since. Resetting the
+ * MCU in that state can stall the firmware upload, so stop the MAC and read
+ * out what's left before the reset.
+ */
+static void xone_mt76_quiesce(struct xone_mt76 *mt)
+{
+	void *buf;
+	int len;
+
+	xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
+	msleep(20);
+
+	buf = kmalloc(XONE_MT_DRAIN_LEN, GFP_KERNEL);
+	if (!buf)
+		return;
+
+	len = xone_mt76_drain_endpoint(mt, XONE_MT_EP_IN_WLAN, buf);
+	len += xone_mt76_drain_endpoint(mt, XONE_MT_EP_IN_CMD, buf);
+	kfree(buf);
+
+	if (len)
+		dev_dbg(mt->dev, "%s: read out %d bytes\n", __func__, len);
 }
 
 int xone_mt76_load_firmware(struct xone_mt76 *mt, const struct firmware *fw)
@@ -589,17 +631,10 @@ int xone_mt76_load_firmware(struct xone_mt76 *mt, const struct firmware *fw)
 
 	if (xone_mt76_read_register(mt, MT_FCE_DMA_ADDR | MT_VEND_TYPE_CFG)) {
 		dev_dbg(mt->dev, "%s: resetting firmware...\n", __func__);
+		xone_mt76_quiesce(mt);
 		err = xone_mt76_reset_firmware(mt);
 		if (err)
 			return err;
-		/*
-		 * The MCU needs time to complete its startup sequence after the
-		 * firmware reset before it can handle the bulk USB commands sent
-		 * by xone_mt76_init_radio(). Without this delay init_radio
-		 * reliably times out (-ETIMEDOUT) on warm reboot.
-		 */
-		msleep(500);
-		return 0;
 	}
 
 	dev_dbg(mt->dev, "%s: loading firmware...\n", __func__);

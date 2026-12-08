@@ -38,6 +38,7 @@ module_param_named(fw_override, fw_override_pid, ushort, 0600);
 /* an association repeated sooner than this may just be a retransmission */
 #define XONE_DONGLE_REASSOC_MIN_AGE msecs_to_jiffies(1000)
 #define XONE_DONGLE_PAIR_SCAN_INTERVAL msecs_to_jiffies(2000)
+#define XONE_DONGLE_PAIR_SCAN_START_DELAY msecs_to_jiffies(8000)
 #define XONE_DONGLE_PWR_OFF_TIMEOUT msecs_to_jiffies(5000)
 #define XONE_DONGLE_FW_REQ_TIMEOUT_MS 3000
 #define XONE_DONGLE_FW_REQ_RETRIES 11 // 30 seconds
@@ -284,7 +285,8 @@ static struct gip_adapter_ops xone_dongle_adapter_ops = {
 };
 
 static int xone_dongle_pairing_handler(struct xone_dongle *dongle, bool enable,
-				       u8 timeout_secs)
+				       u8 timeout_secs,
+				       unsigned long scan_delay)
 {
 	enum xone_mt76_led_mode led;
 	int err = 0;
@@ -319,7 +321,7 @@ static int xone_dongle_pairing_handler(struct xone_dongle *dongle, bool enable,
 		mod_delayed_work(system_percpu_wq, &dongle->pairing_work,
 				 msecs_to_jiffies(timeout_secs * 1000));
 		mod_delayed_work(system_percpu_wq, &dongle->pairing_scan_work,
-				 XONE_DONGLE_PAIR_SCAN_INTERVAL);
+				 scan_delay);
 	} else {
 		cancel_delayed_work(&dongle->pairing_scan_work);
 	}
@@ -333,7 +335,8 @@ err_unlock:
 static int xone_dongle_toggle_pairing(struct xone_dongle *dongle, bool enable)
 {
 	return xone_dongle_pairing_handler(dongle, enable,
-					   XONE_DONGLE_PAIRING_TIMEOUT);
+					   XONE_DONGLE_PAIRING_TIMEOUT,
+					   XONE_DONGLE_PAIR_SCAN_INTERVAL);
 }
 
 static void xone_dongle_pairing_timeout(struct work_struct *work)
@@ -1521,8 +1524,16 @@ static void xone_dongle_fw_load(struct work_struct *work)
 	 * The channel scan cycles through all 12 channels at 2 s each
 	 * (24 s per full cycle), so the timeout must be long enough for
 	 * at least two full cycles.  Use the default 60 s timeout.
+	 *
+	 * Controllers that were connected before the radio restarted can
+	 * take several seconds to associate again, mostly sending probe
+	 * requests in the meantime. Probe requests can't hold the scan here
+	 * (phones send them too), so wait longer before the first channel
+	 * switch. Two full cycles still fit in the timeout.
 	 */
-	err = xone_dongle_toggle_pairing(dongle, true);
+	err = xone_dongle_pairing_handler(dongle, true,
+					  XONE_DONGLE_PAIRING_TIMEOUT,
+					  XONE_DONGLE_PAIR_SCAN_START_DELAY);
 	if (err)
 		dev_err(mt->dev, "%s: enable pairing failed: %d\n",
 			__func__, err);

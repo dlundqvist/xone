@@ -32,6 +32,8 @@
 
 #define XONE_MT_WCID_KEY_LEN 16
 
+#define XONE_MT_MAX_RESP_MISSES 3
+
 /* commands specific to the dongle's firmware */
 enum xone_mt76_ms_command {
 	XONE_MT_SET_MAC_ADDRESS = 0x00,
@@ -244,7 +246,9 @@ void xone_mt76_handle_response(struct xone_mt76 *mt, u8 seq)
  * URBs, so this only works while they are submitted. Firmware chunks and
  * client commands (cmd 0) are sent without a sequence number.
  *
- * If a response doesn't come, stop waiting for the rest of the sequence
+ * After a warm restart, the response to the first command is sometimes
+ * missing, while the following commands get theirs. Only if several
+ * responses in a row don't come, stop waiting for the rest of the sequence
  * and carry on as before.
  */
 static int __xone_mt76_send_command(struct xone_mt76 *mt, struct sk_buff *skb,
@@ -273,12 +277,20 @@ static int __xone_mt76_send_command(struct xone_mt76 *mt, struct sk_buff *skb,
 			   skb->data, skb->len, NULL, XONE_MT_USB_TIMEOUT);
 	consume_skb(skb);
 
-	if (seq && !err &&
-	    !wait_event_timeout(mt->resp_wait, READ_ONCE(mt->resp_seq) == seq,
-				msecs_to_jiffies(XONE_MT_USB_TIMEOUT))) {
-		dev_info(mt->dev, "%s: no response to command %d, not waiting\n",
-			 __func__, cmd);
-		WRITE_ONCE(mt->wait_resp, false);
+	if (seq && !err) {
+		if (wait_event_timeout(mt->resp_wait,
+				       READ_ONCE(mt->resp_seq) == seq,
+				       msecs_to_jiffies(XONE_MT_USB_TIMEOUT))) {
+			mt->resp_misses = 0;
+		} else if (++mt->resp_misses < XONE_MT_MAX_RESP_MISSES) {
+			dev_dbg(mt->dev, "%s: no response to command %d\n",
+				__func__, cmd);
+		} else {
+			dev_info(mt->dev,
+				 "%s: no response to %d commands in a row (last %d), not waiting\n",
+				 __func__, mt->resp_misses, cmd);
+			WRITE_ONCE(mt->wait_resp, false);
+		}
 	}
 
 	if (locked)
@@ -1191,7 +1203,10 @@ int xone_mt76_init_radio(struct xone_mt76 *mt)
 	 * the calibrations, so wait for each one to be run (see
 	 * xone_mt76_send_command()).
 	 */
+	mutex_lock(&mt->resp_lock);
+	mt->resp_misses = 0;
 	WRITE_ONCE(mt->wait_resp, true);
+	mutex_unlock(&mt->resp_lock);
 	err = __xone_mt76_init_radio(mt);
 	WRITE_ONCE(mt->wait_resp, false);
 

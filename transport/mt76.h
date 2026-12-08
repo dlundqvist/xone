@@ -75,6 +75,7 @@ struct xone_mt76 {
 	wait_queue_head_t resp_wait;
 	u8 resp_seq;
 	u8 last_seq;
+	u8 resp_misses;
 };
 
 struct sk_buff *xone_mt76_alloc_message(int len, gfp_t gfp);

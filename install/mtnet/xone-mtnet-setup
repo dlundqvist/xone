@@ -42,6 +42,31 @@ param=/sys/module/xone_mtnet/parameters/channel
 [ -d /sys/module/xone_mtnet ] || modprobe xone_mtnet || fail "can't load xone_mtnet"
 channel=$(cat "$param") || fail "can't read $param"
 
+# A dongle plugged in while Wi-Fi is off runs this twice at once (the
+# interface appears and its radio is blocked), and the two runs would undo each
+# other's steps: take turns, and skip what the other run already did
+exec 9>"/run/lock/xone-mtnet-$iface.lock" || fail "can't open the lock file"
+flock -w 30 9 || fail "timed out waiting for another setup run"
+
+blocked() {
+	for soft in /sys/class/net/"$iface"/phy80211/rfkill*/soft; do
+		[ -e "$soft" ] && [ "$(cat "$soft")" != 0 ] && return 0
+	done
+	return 1
+}
+
+set_up() {
+	! blocked &&
+		ip -o link show "$iface" | grep -q '<[^>]*[<,]UP[,>]' &&
+		[ "$(cat "/sys/class/net/$iface/address")" = \
+		  "$(cat "/sys/class/net/$iface/phy80211/macaddress")" ] &&
+		iw dev "$iface" info | grep -q 'type monitor' &&
+		iw dev "$iface" info | grep -q "channel $channel "
+}
+
+[ -e "/sys/class/net/$iface" ] || exit 0
+set_up && exit 0
+
 for soft in /sys/class/net/"$iface"/phy80211/rfkill*/soft; do
 	[ -e "$soft" ] || continue
 	if [ "$(cat "$soft")" != 0 ]; then

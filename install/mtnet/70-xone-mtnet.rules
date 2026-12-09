@@ -1,3 +1,9 @@
 # Runs the Xbox wireless dongles (045e:02e6 and 045e:02fe) on mt76x2u and
 # xone_mtnet instead of as Wi-Fi adapters.
 ACTION=="add", SUBSYSTEM=="net", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="02e6|02fe", ENV{NM_UNMANAGED}="1", RUN+="/usr/libexec/xone-mtnet-setup $attr{ifindex}"
+
+# Their radio isn't used for Wi-Fi: when Wi-Fi is turned off (NetworkManager,
+# rfkill, systemd-rfkill restoring it at boot), unblock it and set the
+# interface up again. Only the dongle's own radio, and only a soft block
+# (RFKILL_STATE 0)
+ACTION=="change", SUBSYSTEM=="rfkill", ENV{RFKILL_TYPE}=="wlan", ENV{RFKILL_STATE}=="0", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="02e6|02fe", RUN+="/usr/libexec/xone-mtnet-setup rfkill %k"

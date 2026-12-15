@@ -320,9 +320,14 @@ static int xone_dongle_pairing_handler(struct xone_dongle *dongle, bool enable,
 				 msecs_to_jiffies(timeout_secs * 1000));
 		mod_delayed_work(system_percpu_wq, &dongle->pairing_scan_work,
 				 XONE_DONGLE_PAIR_SCAN_INTERVAL);
-	} else {
+	} else if (atomic_read(&dongle->client_count)) {
 		cancel_delayed_work(&dongle->pairing_scan_work);
 	}
+	/*
+	 * Otherwise the channel scan keeps running after the pairing window:
+	 * an already-paired controller may be looking for the dongle on
+	 * another channel and would never be heard.
+	 */
 
 err_unlock:
 	mutex_unlock(&dongle->pairing_lock);
@@ -365,7 +370,10 @@ static void xone_dongle_pairing_scan(struct work_struct *work)
 
 	mutex_lock(&dongle->pairing_lock);
 
-	if (!dongle->pairing)
+	/*
+	 * Outside pairing, keep scanning only while no client is connected.
+	 */
+	if (!dongle->pairing && atomic_read(&dongle->client_count) > 0)
 		goto out_unlock;
 
 	/*
@@ -601,8 +609,14 @@ static int xone_dongle_free_client(struct xone_dongle *dongle,
 			err);
 
 	/* turn off LED if all clients have disconnected */
-	if (atomic_dec_and_test(&dongle->client_count) && !dongle->pairing)
+	if (atomic_dec_and_test(&dongle->client_count) && !dongle->pairing) {
 		err = xone_mt76_set_led_mode(&dongle->mt, XONE_MT_LED_OFF);
+
+		/* look for the controller again on every channel */
+		dongle->last_wlan_rx = jiffies;
+		mod_delayed_work(system_percpu_wq, &dongle->pairing_scan_work,
+				 XONE_DONGLE_PAIR_SCAN_INTERVAL);
+	}
 
 	wake_up(&dongle->disconnect_wait);
 	return err;
@@ -986,8 +1000,7 @@ static int xone_dongle_handle_qos_data(struct xone_dongle *dongle,
 		 * does not rotate away while a controller is mid-handshake,
 		 * complementing the client_count guard in pairing_scan.
 		 */
-		if (dongle->pairing)
-			dongle->last_wlan_rx = jiffies;
+		dongle->last_wlan_rx = jiffies;
 		err = gip_process_buffer(client->adapter, skb->data, skb->len);
 		/* even if a later packet in the buffer failed to parse */
 		if (!client->gip_started)
@@ -1004,8 +1017,7 @@ static int xone_dongle_handle_association(struct xone_dongle *dongle, u8 *addr)
 {
 	struct xone_dongle_event *evt;
 
-	if (dongle->pairing)
-		dongle->last_wlan_rx = jiffies;
+	dongle->last_wlan_rx = jiffies;
 
 	evt = xone_dongle_alloc_event(dongle, XONE_DONGLE_EVT_ADD_CLIENT);
 	if (!evt)
@@ -1056,8 +1068,7 @@ static int xone_dongle_handle_client_command(struct xone_dongle *dongle,
 
 	switch (skb->data[1]) {
 	case XONE_MT_CLIENT_PAIR_REQ:
-		if (dongle->pairing)
-			dongle->last_wlan_rx = jiffies;
+		dongle->last_wlan_rx = jiffies;
 
 		evt_type = XONE_DONGLE_EVT_PAIR_CLIENT;
 		break;
@@ -1098,8 +1109,7 @@ static int xone_dongle_handle_button(struct xone_dongle *dongle)
 	 * window between this event being queued and toggle_pairing() being
 	 * called by the event handler.
 	 */
-	if (dongle->pairing)
-		dongle->last_wlan_rx = jiffies;
+	dongle->last_wlan_rx = jiffies;
 
 	evt = xone_dongle_alloc_event(dongle, XONE_DONGLE_EVT_ENABLE_PAIRING);
 	if (!evt)

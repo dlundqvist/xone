@@ -75,7 +75,7 @@ static char override_mac[ETH_ALEN] = { 0 };
 module_param_array(override_mac, byte, NULL, 0444);
 MODULE_PARM_DESC(override_mac, "Override MAC address (6 bytes), helps deconflict counterfeit adapters");
 
-static u32 xone_mt76_read_register(struct xone_mt76 *mt, u32 addr)
+static int __xone_mt76_read_register(struct xone_mt76 *mt, u32 addr, u32 *val)
 {
 	u8 req = MT_VEND_MULTI_READ;
 	int ret;
@@ -95,10 +95,21 @@ static u32 xone_mt76_read_register(struct xone_mt76 *mt, u32 addr)
 	if (ret < 0) {
 		dev_err(mt->dev, "%s: control message failed: %d\n",
 			__func__, ret);
-		return 0;
+		return ret;
 	}
 
-	return le32_to_cpu(mt->control_data);
+	*val = le32_to_cpu(mt->control_data);
+	return 0;
+}
+
+static u32 xone_mt76_read_register(struct xone_mt76 *mt, u32 addr)
+{
+	u32 val;
+
+	if (__xone_mt76_read_register(mt, addr, &val))
+		return 0;
+
+	return val;
 }
 
 static void xone_mt76_write_register(struct xone_mt76 *mt, u32 addr, u32 val)
@@ -574,7 +585,8 @@ static int xone_mt76_send_firmware(struct xone_mt76 *mt,
 
 static int xone_mt76_reset_firmware(struct xone_mt76 *mt)
 {
-	int err;
+	u32 val;
+	int i, err;
 
 	err = usb_control_msg(mt->udev, usb_sndctrlpipe(mt->udev, 0),
 			      MT_VEND_DEV_MODE, USB_DIR_OUT | USB_TYPE_VENDOR,
@@ -584,7 +596,25 @@ static int xone_mt76_reset_firmware(struct xone_mt76 *mt)
 
 	usleep_range(5000, 10000);
 
-	return 0;
+	/*
+	 * FCE_DMA_ADDR bit 0, which xone_mt76_load_firmware() polls to see
+	 * the firmware start, can stay set for a while after the reset
+	 * request. Don't load the new firmware until it clears. A failed
+	 * read must not count as cleared.
+	 */
+	for (i = 0; i < XONE_MT_POLL_RETRIES; i++) {
+		err = __xone_mt76_read_register(mt, MT_FCE_DMA_ADDR |
+						    MT_VEND_TYPE_CFG, &val);
+		if (err)
+			return err;
+
+		if (!(val & BIT(0)))
+			return 0;
+
+		usleep_range(10000, 20000);
+	}
+
+	return -ETIMEDOUT;
 }
 
 /*

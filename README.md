@@ -10,10 +10,12 @@
 `xone` is a Linux kernel driver for Xbox One and Xbox Series X|S accessories. It serves as a modern replacement for
 `xpad`, aiming to be compatible with Microsoft's *Game Input Protocol* (GIP).
 
-> [!WARNING]
-> As of July 2026, this project is no longer actively maintained.
+> [!NOTE]
+> As of December 2026, [gabrielaguiar96](https://github.com/gabrielaguiar96) helps maintain this project. [dlundqvist](https://github.com/dlundqvist) remains the owner.
 >
-> If it is currently working, nothing should change for you. Support for future kernel versions (`> 7.2`) is not guaranteed. Users of rolling release distros (e.g. SteamOS, CachyOS, Arch) are strongly advised to do a full system backup prior to any kernel upgrades. Please contact dlundqvist if you would like to take over this project!
+> Changes common to all adapters are tested on a second-generation Xbox Wireless Adapter (`045e:02fe`).
+> Changes specific to other hardware, such as the first-generation adapter (`045e:02e6`), third-party controllers or headsets, are merged only after someone with that hardware has tested them.
+> Test reports are welcome!
 
 > [!NOTE]
 > The original project is in maintenance mode, please refer to this one for updates and issues.

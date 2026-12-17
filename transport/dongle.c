@@ -1583,13 +1583,16 @@ static void xone_dongle_fw_load(struct work_struct *work)
 		if (!err)
 			break;
 
+		dev_dbg(mt->dev, "%s: attempt %d failed: %d\n", __func__,
+			i + 1, err);
+
 		/*
-		 * Disconnect, suspend and reset stop the load and then wait
-		 * for this work to finish: don't retry once it is stopped.
-		 * Check both before and after the sleep, and don't sleep
-		 * after the last attempt.
+		 * Disconnect, suspend and reset stop the load and wait for
+		 * this work to finish. Check for STOP_LOADING before and after
+		 * sleeping. Don't sleep after the last attempt or on -ENODEV.
 		 */
-		if (i == 4 || xone_dongle_fw_load_stopped(dongle))
+		if (i == 4 || err == -ENODEV ||
+		    xone_dongle_fw_load_stopped(dongle))
 			break;
 
 		ssleep(1);

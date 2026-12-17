@@ -1490,6 +1490,15 @@ static int xone_dongle_init_urbs_out(struct xone_dongle *dongle)
 	return 0;
 }
 
+/*
+ * Disconnect, suspend, shutdown and reset set STOP_LOADING without a lock,
+ * while the firmware work keeps checking it.
+ */
+static bool xone_dongle_fw_load_stopped(struct xone_dongle *dongle)
+{
+	return READ_ONCE(dongle->fw_state) == XONE_DONGLE_FW_STATE_STOP_LOADING;
+}
+
 static int xone_dongle_fw_requester(const struct firmware **fw,
 				    struct xone_dongle *dongle,
 				    const char *fwname)
@@ -1499,7 +1508,7 @@ static int xone_dongle_fw_requester(const struct firmware **fw,
 
 	dev_dbg(dev, "%s: trying to load firmware %s\n", __func__, fwname);
 	for (int i = 0; i < XONE_DONGLE_FW_REQ_RETRIES; ++i) {
-		if (dongle->fw_state == XONE_DONGLE_FW_STATE_STOP_LOADING) {
+		if (xone_dongle_fw_load_stopped(dongle)) {
 			pr_debug("%s: Stopping firmware load on demand", __func__);
 			return 1;
 		}
@@ -1552,7 +1561,7 @@ static void xone_dongle_fw_load(struct work_struct *work)
 		return;
 	}
 
-	if (dongle->fw_state == XONE_DONGLE_FW_STATE_STOP_LOADING) {
+	if (xone_dongle_fw_load_stopped(dongle)) {
 		release_firmware(fw);
 		return;
 	}
@@ -1563,13 +1572,29 @@ static void xone_dongle_fw_load(struct work_struct *work)
 		err = xone_mt76_load_firmware(mt, fw);
 		if (!err)
 			break;
+
+		/*
+		 * Disconnect, suspend and reset stop the load and then wait
+		 * for this work to finish: don't retry once it is stopped.
+		 * Check both before and after the sleep, and don't sleep
+		 * after the last attempt.
+		 */
+		if (i == 4 || xone_dongle_fw_load_stopped(dongle))
+			break;
+
 		ssleep(1);
+
+		if (xone_dongle_fw_load_stopped(dongle))
+			break;
 	}
 	release_firmware(fw);
 	if (err) {
-		dongle->fw_state = XONE_DONGLE_FW_STATE_ERROR;
-		dev_err(mt->dev, "%s: load firmware failed: %d\n",
-			__func__, err);
+		/* as above, keep STOP_LOADING so that resume can retry */
+		if (cmpxchg(&dongle->fw_state, XONE_DONGLE_FW_STATE_PENDING,
+			    XONE_DONGLE_FW_STATE_ERROR) ==
+		    XONE_DONGLE_FW_STATE_PENDING)
+			dev_err(mt->dev, "%s: load firmware failed: %d\n",
+				__func__, err);
 		return;
 	}
 
@@ -1699,7 +1724,7 @@ static void xone_dongle_destroy(struct xone_dongle *dongle)
 
 	if (dongle->fw_state < XONE_DONGLE_FW_STATE_ERROR) {
 		pr_debug("%s: Firmware not loaded, stopping work", __func__);
-		dongle->fw_state = XONE_DONGLE_FW_STATE_STOP_LOADING;
+		WRITE_ONCE(dongle->fw_state, XONE_DONGLE_FW_STATE_STOP_LOADING);
 	}
 
 	/*
@@ -1835,10 +1860,11 @@ static int xone_dongle_suspend(struct usb_interface *intf, pm_message_t message)
 
 	/*
 	 * Don't let a firmware load run on while the device is suspended.
-	 * Stop it if it is still requesting the firmware file: nothing has
-	 * touched the chip then, and resume starts it over. Past that point
-	 * it can't be stopped, so wait for it to finish (it still enables
-	 * pairing after setting READY) and suspend the radio as usual.
+	 * Stop it if it is still requesting the firmware file, or before it
+	 * retries a failed attempt to load it into the chip: resume starts
+	 * it over. An attempt in progress can't be stopped, so wait for the
+	 * work to finish (after a successful attempt it goes on to bring up
+	 * the radio) and suspend the radio as usual.
 	 */
 	cmpxchg(&dongle->fw_state, XONE_DONGLE_FW_STATE_PENDING,
 		XONE_DONGLE_FW_STATE_STOP_LOADING);
@@ -1871,7 +1897,7 @@ static int xone_dongle_resume(struct usb_interface *intf)
 	struct urb *urb;
 	int err;
 
-	/* suspend stopped the firmware load before it touched the chip */
+	/* suspend stopped the firmware load: start it over */
 	if (dongle->fw_state == XONE_DONGLE_FW_STATE_STOP_LOADING) {
 		pr_debug("%s: Restarting firmware load", __func__);
 		dongle->fw_state = XONE_DONGLE_FW_STATE_PENDING;
@@ -1921,7 +1947,7 @@ static void xone_dongle_shutdown(struct usb_interface *intf)
 	int err;
 
 	if (dongle->fw_state != XONE_DONGLE_FW_STATE_READY)
-		dongle->fw_state = XONE_DONGLE_FW_STATE_STOP_LOADING;
+		WRITE_ONCE(dongle->fw_state, XONE_DONGLE_FW_STATE_STOP_LOADING);
 
 	if (system_state == SYSTEM_RESTART)
 		return;
@@ -1944,7 +1970,7 @@ static int xone_dongle_pre_reset(struct usb_interface *intf)
 		return 0;
 
 	if (dongle->fw_state != XONE_DONGLE_FW_STATE_READY)
-		dongle->fw_state = XONE_DONGLE_FW_STATE_STOP_LOADING;
+		WRITE_ONCE(dongle->fw_state, XONE_DONGLE_FW_STATE_STOP_LOADING);
 
 	/* fw load arms the handshake check and pairing when it finishes */
 	cancel_work_sync(&dongle->load_fw_work);
@@ -2001,7 +2027,7 @@ static int xone_dongle_reset_resume(struct usb_interface *intf)
 	 * reconnecting controller gets a fresh input device.
 	 */
 	if (dongle->fw_state < XONE_DONGLE_FW_STATE_ERROR)
-		dongle->fw_state = XONE_DONGLE_FW_STATE_STOP_LOADING;
+		WRITE_ONCE(dongle->fw_state, XONE_DONGLE_FW_STATE_STOP_LOADING);
 
 	usb_kill_anchored_urbs(&dongle->urbs_in_busy);
 	cancel_work_sync(&dongle->load_fw_work);

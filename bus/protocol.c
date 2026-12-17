@@ -6,6 +6,8 @@
 #include <linux/slab.h>
 #include <linux/bitfield.h>
 #include <linux/uuid.h>
+#include <linux/version.h>
+#include <linux/jiffies.h>
 
 #include "bus.h"
 
@@ -438,7 +440,6 @@ static int gip_send_pkt(struct gip_client *client,
 static int gip_acknowledge_pkt(struct gip_client *client,
 			       struct gip_header *ack)
 {
-	struct gip_chunk_buffer *buf = client->chunk_buf_out;
 	struct gip_header hdr = {};
 	struct gip_pkt_acknowledge pkt = {};
 	u32 len = ack->chunk_offset + ack->packet_length;
@@ -452,8 +453,12 @@ static int gip_acknowledge_pkt(struct gip_client *client,
 	pkt.options = client->id | GIP_OPT_INTERNAL;
 	pkt.length = cpu_to_le16(len);
 
-	if ((ack->options & GIP_OPT_CHUNK) && buf)
-		pkt.remaining = cpu_to_le16(buf->length - len);
+	if (ack->options & GIP_OPT_CHUNK) {
+		struct gip_chunk_buffer *buf = client->chunk_buf_out;
+
+		if (buf)
+			pkt.remaining = cpu_to_le16(buf->length - len);
+	}
 
 	// gip_dbg(client, "%s: ACME(host) command=0x%02x, length=0x%04x\n",
 	// 	__func__, pkt.command, len);
@@ -1635,6 +1640,83 @@ static int gip_dispatch_pkt(struct gip_client *client,
 	return 0;
 }
 
+/*
+ * The device only sends the empty chunk that completes a transfer once the
+ * last chunk has been acknowledged. If that acknowledgment gets lost, the
+ * device doesn't send the last chunk again, and waits for it forever. So
+ * acknowledge the last chunk again until the completion arrives.
+ */
+#define GIP_CHUNK_ACK_TIMEOUT msecs_to_jiffies(100)
+#define GIP_CHUNK_ACK_RETRIES 5
+
+/* system_wq is deprecated in favor of its explicit per-CPU name */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
+#define system_percpu_wq system_wq
+#endif
+
+/* call with chunk_ack_lock held */
+static void gip_schedule_chunk_ack(struct gip_client *client)
+{
+	client->chunk_ack_due = jiffies + GIP_CHUNK_ACK_TIMEOUT;
+	mod_delayed_work(system_percpu_wq, &client->work_chunk_ack,
+			 GIP_CHUNK_ACK_TIMEOUT);
+}
+
+static void gip_expect_chunk_completion(struct gip_client *client,
+					struct gip_header *hdr)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&client->chunk_ack_lock, flags);
+	client->chunk_ack = *hdr;
+	/* nothing remains after the last chunk, don't look at the buffer */
+	client->chunk_ack.options &= ~GIP_OPT_CHUNK;
+	client->chunk_ack_retries = 0;
+	client->chunk_ack_pending = true;
+	gip_schedule_chunk_ack(client);
+	spin_unlock_irqrestore(&client->chunk_ack_lock, flags);
+}
+
+static void gip_stop_chunk_ack(struct gip_client *client)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&client->chunk_ack_lock, flags);
+	client->chunk_ack_pending = false;
+	cancel_delayed_work(&client->work_chunk_ack);
+	spin_unlock_irqrestore(&client->chunk_ack_lock, flags);
+}
+
+void gip_resend_chunk_ack(struct work_struct *work)
+{
+	struct gip_client *client = container_of(to_delayed_work(work),
+						 typeof(*client),
+						 work_chunk_ack);
+	struct gip_header ack;
+	unsigned long flags;
+
+	spin_lock_irqsave(&client->chunk_ack_lock, flags);
+
+	/* stopped, or rearmed for a later transfer since this was queued */
+	if (!client->chunk_ack_pending ||
+	    time_before(jiffies, client->chunk_ack_due)) {
+		spin_unlock_irqrestore(&client->chunk_ack_lock, flags);
+		return;
+	}
+
+	ack = client->chunk_ack;
+	if (++client->chunk_ack_retries < GIP_CHUNK_ACK_RETRIES)
+		gip_schedule_chunk_ack(client);
+	else
+		client->chunk_ack_pending = false;
+
+	spin_unlock_irqrestore(&client->chunk_ack_lock, flags);
+
+	gip_dbg(client, "%s: no completion for command 0x%02x, acknowledging again\n",
+		__func__, ack.command);
+	gip_acknowledge_pkt(client, &ack);
+}
+
 static int gip_process_pkt_chunked(struct gip_client *client,
 				   struct gip_header *hdr, void *data)
 {
@@ -1675,12 +1757,15 @@ static int gip_process_pkt_chunked(struct gip_client *client,
 		 * not asked in current chunk header
 		 */
 		bool last_chunk = (buf->length == len);
-		if ((hdr->options & GIP_OPT_ACKNOWLEDGE) || last_chunk) {
-			err = gip_acknowledge_pkt(client, hdr);
-			if (err)
-				return err;
-		}
+
 		memcpy(buf->data + hdr->chunk_offset, data, hdr->packet_length);
+
+		if (last_chunk)
+			gip_expect_chunk_completion(client, hdr);
+
+		if ((hdr->options & GIP_OPT_ACKNOWLEDGE) || last_chunk)
+			return gip_acknowledge_pkt(client, hdr);
+
 		return 0;
 	}
 
@@ -1689,6 +1774,7 @@ static int gip_process_pkt_chunked(struct gip_client *client,
 	 * buffer first: handling the packet can remove the client (e.g. a
 	 * disconnect status), and it may be freed before this returns.
 	 */
+	gip_stop_chunk_ack(client);
 	client->chunk_buf_out = NULL;
 	err = gip_dispatch_pkt(client, hdr, buf->data, buf->length);
 	kfree(buf);
@@ -1702,6 +1788,8 @@ static int gip_process_pkt(struct gip_client *client,
 	int err;
 
 	if (hdr->options & GIP_OPT_CHUNK_START) {
+		/* a new transfer replaces any unfinished one */
+		gip_stop_chunk_ack(client);
 		err = gip_init_chunk_buffer(client, hdr,
 					    &client->chunk_buf_out, true);
 		if (err)

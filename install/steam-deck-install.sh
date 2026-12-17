@@ -1,7 +1,16 @@
 #! /usr/bin/env bash
 
+ro_status=$(steamos-readonly status)
+if [[ $ro_status == "enabled" ]]; then
+    echo "Disabling readonly"
+    echo ""
+    # make the system read-only again however the script ends
+    trap 'echo "Enabling readonly"; sudo steamos-readonly enable || exit 1' EXIT
+    sudo steamos-readonly disable || exit 1
+fi
+
 if [[ $1 == "remove" ]]; then
-	sudo pacman -Rcns xone-dkms
+	sudo pacman -Rcns xone-dkms || exit 1
 
 	echo ""
 	echo ""
@@ -9,13 +18,6 @@ if [[ $1 == "remove" ]]; then
 	echo "Just reboot your Deck :)"
 
 	exit 0
-fi
-
-ro_status=$(steamos-readonly status)
-if [[ $ro_status == "enabled" ]]; then
-    echo "Disabling readonly"
-    echo ""
-    steamos-readonly disable
 fi
 
 pacman-key --init

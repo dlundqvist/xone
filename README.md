@@ -176,11 +176,14 @@ sudo sh -c "$(curl -fsSL https://raw.githubusercontent.com/dlundqvist/xone/maste
 ```
 #### Uninstall:
 ```bash
+sudo steamos-readonly disable
 sudo pacman -Rcns xone-dkms
+sudo steamos-readonly enable
 ```
-Optionally, lock your deck and  remove password
+If you intentionally keep your system writable, skip both `steamos-readonly` commands.
+
+Optionally, remove the password
 ```bash
-steamos-readonly enable
 # enter current one and leave the new password blank
 passwd deck
 ```

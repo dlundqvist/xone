@@ -64,25 +64,32 @@ pacman -Syu --noconfirm base-devel fakeroot glibc git \
 # Install build dependencies manually
 pacman -Syu --noconfirm --asdeps dkms w3m html-xml-utils
 
+# Remove unneeded build dependencies and the build files
+cleanup() {
+	pacman -Rcns --noconfirm w3m html-xml-utils
+
+	echo ""
+	echo "Again, don't worry about this ^"
+
+	cd ..
+	rm -rf xone-install
+}
+
+fail() {
+	echo "Error when installing xone. Exiting..."
+	cleanup
+	exit 1
+}
+
 # build and install separately to avoid repeated password prompts
 # xone-dkms depends on xone-dongle-firmware, so install the firmware first
-sudo -u deck makepkg -Ccf -p PKGBUILD_FIRMWARE || exit 1
-pacman -U --noconfirm --asdeps xone-dongle-firmware-*.tar.zst || exit 1
+sudo -u deck makepkg -Ccf -p PKGBUILD_FIRMWARE || fail
+pacman -U --noconfirm --asdeps xone-dongle-firmware-*.tar.zst || fail
 
-sudo -u deck makepkg -Ccf -p PKGBUILD_XONE || exit 1
-if ! pacman -U --noconfirm xone-dkms-*.tar.zst; then
-	echo "Error when installing xone. Exiting..."
-	exit 1
-fi
+sudo -u deck makepkg -Ccf -p PKGBUILD_XONE || fail
+pacman -U --noconfirm xone-dkms-*.tar.zst || fail
 
-# Remove unneeded build dependencies
-pacman -Rcns --noconfirm w3m html-xml-utils
-
-echo ""
-echo "Again, don't worry about this ^"
-
-cd ..
-rm -rf xone-install
+cleanup
 
 echo ""
 echo ""

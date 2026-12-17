@@ -315,6 +315,16 @@ static int xone_dongle_pairing_handler(struct xone_dongle *dongle, bool enable,
 	if (dongle->pairing == enable)
 		goto err_put;
 
+	/*
+	 * Not while the firmware work is loading the firmware or bringing up
+	 * the radio: it uses the same mt->control_data buffer for register
+	 * accesses. xone_dongle_init() takes pairing_lock to leave READY.
+	 */
+	if (READ_ONCE(dongle->fw_state) != XONE_DONGLE_FW_STATE_READY) {
+		err = -ENODEV;
+		goto err_put;
+	}
+
 	err = xone_mt76_set_pairing(&dongle->mt, enable);
 	if (err)
 		goto err_put;
@@ -1573,13 +1583,16 @@ static void xone_dongle_fw_load(struct work_struct *work)
 		if (!err)
 			break;
 
+		dev_dbg(mt->dev, "%s: attempt %d failed: %d\n", __func__,
+			i + 1, err);
+
 		/*
-		 * Disconnect, suspend and reset stop the load and then wait
-		 * for this work to finish: don't retry once it is stopped.
-		 * Check both before and after the sleep, and don't sleep
-		 * after the last attempt.
+		 * Disconnect, suspend and reset stop the load and wait for
+		 * this work to finish. Check for STOP_LOADING before and after
+		 * sleeping. Don't sleep after the last attempt or on -ENODEV.
 		 */
-		if (i == 4 || xone_dongle_fw_load_stopped(dongle))
+		if (i == 4 || err == -ENODEV ||
+		    xone_dongle_fw_load_stopped(dongle))
 			break;
 
 		ssleep(1);
@@ -1674,7 +1687,11 @@ static int xone_dongle_init(struct xone_dongle *dongle)
 	/* the chip starts over, so it can't report anything stale */
 	bitmap_zero(dongle->reaped, XONE_DONGLE_MAX_CLIENTS);
 
-	dongle->fw_state = XONE_DONGLE_FW_STATE_PENDING;
+	/* see xone_dongle_pairing_handler() */
+	mutex_lock(&dongle->pairing_lock);
+	WRITE_ONCE(dongle->fw_state, XONE_DONGLE_FW_STATE_PENDING);
+	mutex_unlock(&dongle->pairing_lock);
+
 	schedule_work(&dongle->load_fw_work);
 	return 0;
 }

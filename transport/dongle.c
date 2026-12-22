@@ -138,8 +138,11 @@ struct xone_dongle {
 	struct workqueue_struct *event_wq;
 	/* events queued or running, see xone_dongle_autosuspend() */
 	atomic_t events_pending;
-	/* the radio was suspended by autosuspend */
+	/* the radio is suspended, and if so, whether by autosuspend */
+	bool suspended;
 	bool autosuspended;
+	/* a system resume is turning the radio back on */
+	bool system_resume;
 	struct work_struct load_fw_work;
 
 	enum xone_dongle_fw_state fw_state;
@@ -1138,6 +1141,10 @@ static int xone_dongle_handle_client_command(struct xone_dongle *dongle,
 
 	switch (skb->data[1]) {
 	case XONE_MT_CLIENT_PAIR_REQ:
+		/* the radio isn't running yet, the reply would interfere */
+		if (atomic64_read(&dongle->assoc_ignore_until) == KTIME_MAX)
+			return 0;
+
 		if (dongle->pairing)
 			dongle->last_wlan_rx = jiffies;
 
@@ -1173,6 +1180,14 @@ static int xone_dongle_handle_client_command(struct xone_dongle *dongle,
 static int xone_dongle_handle_button(struct xone_dongle *dongle)
 {
 	struct xone_dongle_event *evt;
+
+	/*
+	 * A system resume disables pairing when it turns the radio back on.
+	 * Until it's done, the adapter can also still be marked as runtime
+	 * suspended, and enabling pairing would resume it a second time.
+	 */
+	if (READ_ONCE(dongle->system_resume))
+		return 0;
 
 	/*
 	 * Refresh last_wlan_rx immediately on a physical button press so the
@@ -1749,6 +1764,7 @@ static int xone_dongle_init(struct xone_dongle *dongle)
 
 	/* the chip starts with pairing disabled */
 	xone_dongle_clear_pairing(dongle);
+	dongle->suspended = false;
 	dongle->autosuspended = false;
 
 	schedule_work(&dongle->load_fw_work);
@@ -1968,6 +1984,7 @@ static int xone_dongle_autosuspend(struct usb_interface *intf)
 	cancel_delayed_work_sync(&dongle->pairing_work);
 	cancel_delayed_work_sync(&dongle->pairing_scan_work);
 
+	dongle->suspended = true;
 	dongle->autosuspended = true;
 	err = xone_mt76_suspend_radio(&dongle->mt);
 	if (!err)
@@ -2028,6 +2045,7 @@ static int xone_dongle_suspend(struct usb_interface *intf, pm_message_t message)
 	/* resume disables pairing in the chip */
 	xone_dongle_clear_pairing(dongle);
 
+	dongle->suspended = true;
 	return xone_mt76_suspend_radio(&dongle->mt);
 }
 
@@ -2050,6 +2068,14 @@ static int xone_dongle_resume(struct usb_interface *intf)
 		return 0;
 	}
 
+	/*
+	 * An event handled between a system resume and the PM core taking note
+	 * of it resumes the adapter again.
+	 */
+	if (!dongle->suspended)
+		return 0;
+
+	dongle->suspended = false;
 	xone_dongle_ignore_associations(dongle);
 
 	/*
@@ -2063,19 +2089,22 @@ static int xone_dongle_resume(struct usb_interface *intf)
 	runtime = dongle->autosuspended &&
 		  !pm_runtime_status_suspended(&dongle->mt.udev->dev);
 	dongle->autosuspended = false;
+	WRITE_ONCE(dongle->system_resume, !runtime);
 
 	if (!runtime)
 		msleep(1500);
 
 	err = xone_dongle_submit_urbs_in(dongle);
 	if (err)
-		return err;
+		goto out;
 
 	if (!runtime)
 		msleep(1000);
 
 	err = xone_mt76_resume_radio(&dongle->mt);
 	xone_dongle_accept_associations(dongle);
+out:
+	WRITE_ONCE(dongle->system_resume, false);
 	if (err)
 		return err;
 

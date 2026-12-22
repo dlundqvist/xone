@@ -1689,6 +1689,27 @@ err_init_urbs:
 	dev_err(mt->dev, "%s: init URBs failed: %d\n", __func__, err);
 }
 
+/*
+ * Forget about pairing that was interrupted, i.e. after its timeout has been
+ * cancelled, and drop the reference that enabling it took.
+ */
+static void xone_dongle_clear_pairing(struct xone_dongle *dongle)
+{
+	mutex_lock(&dongle->pairing_lock);
+	if (dongle->pairing) {
+		dongle->pairing = false;
+		usb_autopm_put_interface(to_usb_interface(dongle->mt.dev));
+	}
+	mutex_unlock(&dongle->pairing_lock);
+}
+
+/* connected clients hold a single reference */
+static void xone_dongle_clear_client_count(struct xone_dongle *dongle)
+{
+	if (atomic_xchg(&dongle->client_count, 0))
+		usb_autopm_put_interface(to_usb_interface(dongle->mt.dev));
+}
+
 static int xone_dongle_init(struct xone_dongle *dongle)
 {
 	init_usb_anchor(&dongle->urbs_out_idle);
@@ -1703,6 +1724,9 @@ static int xone_dongle_init(struct xone_dongle *dongle)
 	mutex_lock(&dongle->pairing_lock);
 	WRITE_ONCE(dongle->fw_state, XONE_DONGLE_FW_STATE_PENDING);
 	mutex_unlock(&dongle->pairing_lock);
+
+	/* the chip starts with pairing disabled */
+	xone_dongle_clear_pairing(dongle);
 
 	schedule_work(&dongle->load_fw_work);
 	return 0;
@@ -1784,6 +1808,8 @@ static void xone_dongle_destroy(struct xone_dongle *dongle)
 		kfree(client);
 		dongle->clients[i] = NULL;
 	}
+	xone_dongle_clear_client_count(dongle);
+	xone_dongle_clear_pairing(dongle);
 
 	usb_poison_anchored_urbs(&dongle->urbs_out_busy);
 
@@ -1986,6 +2012,8 @@ static int xone_dongle_suspend(struct usb_interface *intf, pm_message_t message)
 	usb_kill_anchored_urbs(&dongle->urbs_out_busy);
 	cancel_delayed_work_sync(&dongle->pairing_work);
 	cancel_delayed_work_sync(&dongle->pairing_scan_work);
+	/* resume disables pairing in the chip */
+	xone_dongle_clear_pairing(dongle);
 
 	return xone_mt76_suspend_radio(&dongle->mt);
 }
@@ -2146,7 +2174,7 @@ static int xone_dongle_reset_resume(struct usb_interface *intf)
 		kfree(client);
 		dongle->clients[i] = NULL;
 	}
-	atomic_set(&dongle->client_count, 0);
+	xone_dongle_clear_client_count(dongle);
 
 	usb_kill_anchored_urbs(&dongle->urbs_out_busy);
 
@@ -2159,7 +2187,6 @@ static int xone_dongle_reset_resume(struct usb_interface *intf)
 		usb_free_urb(urb);
 	}
 
-	dongle->pairing = false;
 	dongle->pairing_scan_idx = 0;
 	dongle->last_wlan_rx = 0;
 

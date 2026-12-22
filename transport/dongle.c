@@ -136,6 +136,8 @@ struct xone_dongle {
 	wait_queue_head_t disconnect_wait;
 
 	struct workqueue_struct *event_wq;
+	/* events queued or running, see xone_dongle_autosuspend() */
+	atomic_t events_pending;
 	struct work_struct load_fw_work;
 
 	enum xone_dongle_fw_state fw_state;
@@ -672,8 +674,9 @@ static int xone_dongle_free_client(struct xone_dongle *dongle,
  * (xone_dongle_slot_reaped()).
  *
  * Every path that stops the dongle must stop the producers of events (IN
- * URBs, load_fw_work), flush event_wq and only then cancel this work, so
- * that nothing can arm it again afterwards.
+ * URBs, load_fw_work), flush event_wq (or check that there are no events, see
+ * xone_dongle_autosuspend()) and only then cancel this work, so that nothing
+ * can arm it again afterwards.
  */
 static void xone_dongle_handshake_check(struct work_struct *work)
 {
@@ -955,9 +958,11 @@ static void xone_dongle_handle_event(struct work_struct *work)
 			__func__, err);
 
 handle_event_free:
+	atomic_dec(&evt->dongle->events_pending);
 	kfree(evt);
 }
 
+/* the caller must queue the event */
 static struct xone_dongle_event *
 xone_dongle_alloc_event(struct xone_dongle *dongle,
 			enum xone_dongle_event_type type)
@@ -971,6 +976,7 @@ xone_dongle_alloc_event(struct xone_dongle *dongle,
 	evt->type = type;
 	evt->dongle = dongle;
 	INIT_WORK(&evt->work, xone_dongle_handle_event);
+	atomic_inc(&dongle->events_pending);
 
 	return evt;
 }
@@ -1640,12 +1646,18 @@ static void xone_dongle_fw_load(struct work_struct *work)
 	}
 
 	xone_dongle_accept_associations(dongle);
-	dongle->fw_state = XONE_DONGLE_FW_STATE_READY;
 
+	/*
+	 * If autosuspend is enabled already, changing the delay can suspend
+	 * the adapter from here, and suspend waits for this work. It refuses
+	 * to while the firmware isn't ready.
+	 */
 	device_wakeup_enable(&dongle->mt.udev->dev);
 	pm_runtime_set_autosuspend_delay(&dongle->mt.udev->dev,
 					 XONE_DONGLE_SUSPEND_DELAY);
 	usb_enable_autosuspend(dongle->mt.udev);
+
+	dongle->fw_state = XONE_DONGLE_FW_STATE_READY;
 
 	/*
 	* GK: Unecessary. Proper dongle suspension handles better the strict RX filter
@@ -1870,10 +1882,77 @@ static void xone_dongle_disconnect(struct usb_interface *intf)
 	usb_set_intfdata(intf, NULL);
 }
 
+static int xone_dongle_submit_urbs_in(struct xone_dongle *dongle)
+{
+	struct urb *urb;
+	int err;
+
+	while ((urb = usb_get_from_anchor(&dongle->urbs_in_idle))) {
+		usb_anchor_urb(urb, &dongle->urbs_in_busy);
+		err = usb_submit_urb(urb, GFP_KERNEL);
+		if (err)
+			xone_dongle_park_urb_in(dongle, urb);
+
+		usb_free_urb(urb);
+		if (err)
+			return err;
+	}
+
+	return 0;
+}
+
+static int xone_dongle_resume(struct usb_interface *intf);
+
+/*
+ * Clients and pairing hold a runtime PM reference, so there are none here.
+ *
+ * Events can take such a reference, which waits for this suspend to finish:
+ * never wait for them, stay awake instead. The USB core doesn't resume an
+ * interface that failed to suspend, so try to undo everything on failure.
+ */
+static int xone_dongle_autosuspend(struct usb_interface *intf)
+{
+	struct xone_dongle *dongle = usb_get_intfdata(intf);
+	int err;
+
+	/* the IN URBs are the only source of events */
+	usb_kill_anchored_urbs(&dongle->urbs_in_busy);
+	if (atomic_read(&dongle->events_pending)) {
+		err = xone_dongle_submit_urbs_in(dongle);
+		if (err)
+			dev_err(dongle->mt.dev, "%s: submit failed: %d\n",
+				__func__, err);
+		return -EBUSY;
+	}
+
+	cancel_delayed_work_sync(&dongle->handshake_work);
+	usb_kill_anchored_urbs(&dongle->urbs_out_busy);
+	cancel_delayed_work_sync(&dongle->pairing_work);
+	cancel_delayed_work_sync(&dongle->pairing_scan_work);
+
+	err = xone_mt76_suspend_radio(&dongle->mt);
+	if (!err)
+		return 0;
+
+	dev_err(dongle->mt.dev, "%s: suspend radio failed: %d\n",
+		__func__, err);
+	err = xone_dongle_resume(intf);
+	if (err)
+		dev_err(dongle->mt.dev, "%s: resume failed: %d\n",
+			__func__, err);
+
+	return -EBUSY;
+}
+
 static int xone_dongle_suspend(struct usb_interface *intf, pm_message_t message)
 {
 	struct xone_dongle *dongle = usb_get_intfdata(intf);
 	int err;
+
+	/* the adapter isn't idle while its firmware is being loaded */
+	if (PMSG_IS_AUTO(message) &&
+	    READ_ONCE(dongle->fw_state) == XONE_DONGLE_FW_STATE_PENDING)
+		return -EBUSY;
 
 	/*
 	 * Don't let a firmware load run on while the device is suspended.
@@ -1891,6 +1970,9 @@ static int xone_dongle_suspend(struct usb_interface *intf, pm_message_t message)
 		pr_debug("%s: Skipping radio suspend", __func__);
 		return 0;
 	}
+
+	if (PMSG_IS_AUTO(message))
+		return xone_dongle_autosuspend(intf);
 
 	err = xone_dongle_power_off_clients(dongle);
 	if (err)
@@ -1911,7 +1993,6 @@ static int xone_dongle_suspend(struct usb_interface *intf, pm_message_t message)
 static int xone_dongle_resume(struct usb_interface *intf)
 {
 	struct xone_dongle *dongle = usb_get_intfdata(intf);
-	struct urb *urb;
 	int err;
 
 	/* suspend stopped the firmware load: start it over */
@@ -1930,16 +2011,9 @@ static int xone_dongle_resume(struct usb_interface *intf)
 	xone_dongle_ignore_associations(dongle);
 	msleep(1500);
 
-	while ((urb = usb_get_from_anchor(&dongle->urbs_in_idle))) {
-		usb_anchor_urb(urb, &dongle->urbs_in_busy);
-		err = usb_submit_urb(urb, GFP_KERNEL);
-		if (err)
-			xone_dongle_park_urb_in(dongle, urb);
-
-		usb_free_urb(urb);
-		if (err)
-			return err;
-	}
+	err = xone_dongle_submit_urbs_in(dongle);
+	if (err)
+		return err;
 
 	msleep(1000);
 	err = xone_mt76_resume_radio(&dongle->mt);

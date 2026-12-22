@@ -29,6 +29,10 @@ install: clean
 	./install.sh
 	./install/firmware.sh --skip-disclaimer
 
+install-dongle: clean
+	./install.sh --dongle-only
+	./install/firmware.sh --skip-disclaimer
+
 install-debug: clean
 	./install.sh --debug
 	./install/firmware.sh --skip-disclaimer

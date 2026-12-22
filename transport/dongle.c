@@ -1695,27 +1695,10 @@ static void xone_dongle_fw_load(struct work_struct *work)
 	dongle->fw_state = XONE_DONGLE_FW_STATE_READY;
 
 	/*
-	* GK: Unecessary. Proper dongle suspension handles better the strict RX filter
-	* and can allow the reconnection of already paired controllers
-	*/
-	/*
-	 * xone_mt76_init_radio() ends with xone_mt76_set_pairing(false),
-	 * which sets the beacon pair flag to 0 and a more restrictive RX
-	 * filter. Already-paired controllers can still reconnect in that
-	 * state: their association requests are addressed to the adapter,
-	 * and the filter lets those through.
-	 *
-	 * Pairing is enabled here anyway, so that controllers present at
-	 * boot or after a replug are picked up without a manual button press.
-	 * The channel scan cycles through all 12 channels at 2 s each
-	 * (24 s per full cycle), so the timeout must be long enough for
-	 * at least two full cycles.  Use the default 60 s timeout.
+	 * Pairing stays disabled. Already-paired controllers can still
+	 * connect: their association requests are addressed to the adapter,
+	 * and the more restrictive RX filter lets those through.
 	 */
-	// err = xone_dongle_toggle_pairing(dongle, true);
-	// if (err)
-	// 	dev_err(mt->dev, "%s: enable pairing failed: %d\n",
-	// 		__func__, err);
-
 	xone_dongle_restart_handshake_check(dongle);
 	return;
 

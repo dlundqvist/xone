@@ -30,3 +30,10 @@ jobs:
           KDIR="$(ls -d /usr/src/linux-headers-*-generic | sort -V | tail -n1)"
           echo "Building against $KDIR"
           make -C "$KDIR" M="$PWD" modules
+
+      - name: 'Build (dongle-only)'
+        run: |
+          KDIR="$(ls -d /usr/src/linux-headers-*-generic | sort -V | tail -n1)"
+          make -C "$KDIR" M="$PWD" clean
+          make -C "$KDIR" M="$PWD" XONE_WIRED=0 modules
+          test ! -e xone_wired.ko

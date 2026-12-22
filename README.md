@@ -29,7 +29,7 @@
 - [ ] Bluetooth devices (check out [`xpadneo`](https://github.com/atar-axis/xpadneo))
 
 Installing `xone` will disable the `xpad` kernel driver. If you only use the Xbox Wireless Dongle, you can install in
-dongle-only mode (`sudo make install-dongle`, or `make XONE_WIRED=0`) to keep the in-tree `xpad` driver enabled for
+dongle-only mode (`sudo make install-dongle`) to keep the in-tree `xpad` driver enabled for
 wired controllers. Otherwise, if you use Xbox or Xbox 360 peripherals alongside wired Xbox One controllers, install
 [`xpad-noone`](https://github.com/forkymcforkface/xpad-noone) as a replacement for `xpad`.
 
@@ -162,6 +162,8 @@ Just run the install script again after pulling the newset changes from the repo
 git pull
 sudo make install
 ```
+
+If you installed in dongle-only mode, run `sudo make install-dongle` instead of `sudo make install`.
 
 Reboot is highly suggested
 

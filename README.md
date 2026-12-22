@@ -17,6 +17,12 @@
 > Changes specific to other hardware, such as the first-generation adapter (`045e:02e6`), third-party controllers or headsets, are merged only after someone with that hardware has tested them.
 > Test reports are welcome!
 
+> [!IMPORTANT]
+> The latest release, 0.5.8, doesn't build on Linux 7.4 ([#273](https://github.com/dlundqvist/xone/issues/273)).
+> Until the next release, install from `master` using the [installation guide](#installation). Remove any existing distribution package first.
+>
+> On Arch-based distributions, you can use `xone-dkms-git` from the AUR instead. If you already use it, rebuild and reinstall it. If you previously installed from source, run `sudo ./uninstall.sh` from the source directory first.
+
 > [!NOTE]
 > The original project is in maintenance mode, please refer to this one for updates and issues.
 > 

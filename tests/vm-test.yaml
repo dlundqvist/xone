@@ -1,0 +1,36 @@
+name: 'VM Test'
+
+on:
+  pull_request:
+  push:
+
+permissions: {}
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  vm-test:
+    name: 'Ubuntu 24.04 DKMS VM Test'
+    runs-on: 'ubuntu-24.04'
+    steps:
+      - name: 'Checkout'
+        uses: 'actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0' # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: 'Enable KVM access'
+        run: sudo chmod 666 /dev/kvm
+
+      - name: 'Install Nix'
+        uses: 'NixOS/nix-installer-action@main'
+
+      - name: 'Enable Magic Nix Cache'
+        uses: 'DeterminateSystems/magic-nix-cache-action@main'
+
+      - name: 'Build VM test driver'
+        run: nix build .#vm-test -L
+
+      - name: 'Run VM test'
+        run: ./result/bin/test-driver

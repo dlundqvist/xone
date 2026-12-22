@@ -167,6 +167,7 @@ struct gip_gamepad {
 		struct delayed_work work;
 		struct gip_gamepad_pkt_input ref;
 		u8 paddles;
+		u8 share;
 	} idle;
 };
 
@@ -487,6 +488,8 @@ static int gip_gamepad_op_input(struct gip_client *client, void *data, u32 len)
 	struct input_dev *dev = gamepad->input.dev;
 	u16 buttons;
 	u8 share_offset = GIP_GP_BTN_SHARE_OFFSET;
+	u8 share = 0;
+	bool active;
 
 	if (len < sizeof(*pkt))
 		return -EINVAL;
@@ -501,8 +504,8 @@ static int gip_gamepad_op_input(struct gip_client *client, void *data, u32 len)
 		if (len < share_offset)
 			return -EINVAL;
 
-		input_report_key(dev, KEY_RECORD,
-				 ((u8 *)data)[len - share_offset]);
+		share = ((u8 *)data)[len - share_offset];
+		input_report_key(dev, KEY_RECORD, share);
 	}
 
 	input_report_key(dev, BTN_START, buttons & GIP_GP_BTN_MENU);
@@ -578,7 +581,16 @@ static int gip_gamepad_op_input(struct gip_client *client, void *data, u32 len)
 					 !!(buttons & GIP_GP_BTN_DPAD_U));
 	input_sync(dev);
 
-	if (gip_gamepad_idle_activity(gamepad, pkt))
+	active = gip_gamepad_idle_activity(gamepad, pkt);
+	if (share != gamepad->idle.share) {
+		gamepad->idle.share = share;
+		active = true;
+	}
+	if (report_paddles && paddles != gamepad->idle.paddles) {
+		gamepad->idle.paddles = paddles;
+		active = true;
+	}
+	if (active)
 		gip_gamepad_idle_touch(gamepad);
 
 	return 0;

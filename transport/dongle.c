@@ -299,11 +299,22 @@ static struct gip_adapter_ops xone_dongle_adapter_ops = {
 	.set_encryption_key = xone_dongle_set_encryption_key,
 };
 
+/*
+ * The adapter doesn't work anymore, but nothing else would notice: the USB
+ * core ignores errors from resume, for example. Start over, which loads the
+ * firmware again.
+ */
+static void xone_dongle_queue_reset(struct xone_dongle *dongle)
+{
+	if (dongle->mt.udev->state != USB_STATE_NOTATTACHED)
+		usb_queue_reset_device(to_usb_interface(dongle->mt.dev));
+}
+
 static int xone_dongle_pairing_handler(struct xone_dongle *dongle, bool enable,
 				       u8 timeout_secs)
 {
 	enum xone_mt76_led_mode led;
-	int err = 0;
+	int err = 0, undo_err;
 
 	/*
 	 * Wake the adapter before talking to the chip. Not under pairing_lock:
@@ -333,8 +344,14 @@ static int xone_dongle_pairing_handler(struct xone_dongle *dongle, bool enable,
 	}
 
 	err = xone_mt76_set_pairing(&dongle->mt, enable);
-	if (err)
-		goto err_put;
+	if (err) {
+		/* it may have failed halfway, so disable it (again) */
+		undo_err = xone_mt76_set_pairing(&dongle->mt, false);
+		if (undo_err)
+			xone_dongle_queue_reset(dongle);
+		if (enable || undo_err)
+			goto err_put;
+	}
 
 	if (enable)
 		led = XONE_MT_LED_BLINK;
@@ -1650,10 +1667,11 @@ static void xone_dongle_fw_load(struct work_struct *work)
 
 	for (int i = 0; i < 3; i++) {
 		err = xone_mt76_init_radio(mt);
-		if (err != -ETIMEDOUT)
+		if (!err || i == 2 ||
+		    dongle->mt.udev->state == USB_STATE_NOTATTACHED)
 			break;
-		dev_dbg(mt->dev, "%s: init radio timed out, retrying (%d/3)\n",
-			__func__, i + 1);
+		dev_dbg(mt->dev, "%s: init radio failed: %d, retrying (%d/2)\n",
+			__func__, err, i + 1);
 		msleep(500);
 	}
 	if (err) {
@@ -1953,16 +1971,6 @@ static int xone_dongle_submit_urbs_in(struct xone_dongle *dongle)
 	}
 
 	return 0;
-}
-
-/*
- * The USB core ignores errors from resume, and the adapter can't receive
- * anything after one. Start over, which loads the firmware again.
- */
-static void xone_dongle_queue_reset(struct xone_dongle *dongle)
-{
-	if (dongle->mt.udev->state != USB_STATE_NOTATTACHED)
-		usb_queue_reset_device(to_usb_interface(dongle->mt.dev));
 }
 
 static int xone_dongle_resume(struct usb_interface *intf);

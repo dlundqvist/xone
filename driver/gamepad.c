@@ -148,6 +148,8 @@ struct gip_gamepad_rumble {
 	struct gip_gamepad_pkt_rumble pkt;
 
 	struct gip_gamepad *parent;
+	/* the gamepad is being removed, don't start the timer again */
+	bool stopped;
 };
 
 struct gip_gamepad {
@@ -276,7 +278,7 @@ static int gip_gamepad_queue_rumble(struct input_dev *dev, void *data,
 	rumble->pkt.right = mag_right * GIP_GP_RUMBLE_MAX / U16_MAX;
 
 	/* delay rumble to work around firmware bug */
-	if (!timer_pending(&rumble->timer))
+	if (!rumble->stopped && !timer_pending(&rumble->timer))
 		mod_timer(&rumble->timer, rumble->last + GIP_GP_RUMBLE_DELAY);
 
 	spin_unlock_irqrestore(&rumble->lock, flags);
@@ -654,8 +656,14 @@ static int gip_gamepad_probe(struct gip_client *client)
 static void gip_gamepad_remove(struct gip_client *client)
 {
 	struct gip_gamepad *gamepad = dev_get_drvdata(&client->dev);
+	unsigned long flags;
 
 	cancel_delayed_work_sync(&gamepad->idle.work);
+
+	/* unregistering the input device later stops effects still playing */
+	spin_lock_irqsave(&gamepad->rumble.lock, flags);
+	gamepad->rumble.stopped = true;
+	spin_unlock_irqrestore(&gamepad->rumble.lock, flags);
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6,15,0)
 	del_timer_sync(&gamepad->rumble.timer);

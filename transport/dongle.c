@@ -1955,6 +1955,16 @@ static int xone_dongle_submit_urbs_in(struct xone_dongle *dongle)
 	return 0;
 }
 
+/*
+ * The USB core ignores errors from resume, and the adapter can't receive
+ * anything after one. Start over, which loads the firmware again.
+ */
+static void xone_dongle_queue_reset(struct xone_dongle *dongle)
+{
+	if (dongle->mt.udev->state != USB_STATE_NOTATTACHED)
+		usb_queue_reset_device(to_usb_interface(dongle->mt.dev));
+}
+
 static int xone_dongle_resume(struct usb_interface *intf);
 
 /*
@@ -1973,9 +1983,11 @@ static int xone_dongle_autosuspend(struct usb_interface *intf)
 	usb_kill_anchored_urbs(&dongle->urbs_in_busy);
 	if (atomic_read(&dongle->events_pending)) {
 		err = xone_dongle_submit_urbs_in(dongle);
-		if (err)
+		if (err) {
 			dev_err(dongle->mt.dev, "%s: submit failed: %d\n",
 				__func__, err);
+			xone_dongle_queue_reset(dongle);
+		}
 		return -EBUSY;
 	}
 
@@ -2105,8 +2117,10 @@ static int xone_dongle_resume(struct usb_interface *intf)
 	xone_dongle_accept_associations(dongle);
 out:
 	WRITE_ONCE(dongle->system_resume, false);
-	if (err)
+	if (err) {
+		xone_dongle_queue_reset(dongle);
 		return err;
+	}
 
 	xone_dongle_restart_handshake_check(dongle);
 

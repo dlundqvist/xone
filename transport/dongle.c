@@ -138,6 +138,8 @@ struct xone_dongle {
 	struct workqueue_struct *event_wq;
 	/* events queued or running, see xone_dongle_autosuspend() */
 	atomic_t events_pending;
+	/* the radio was suspended by autosuspend */
+	bool autosuspended;
 	struct work_struct load_fw_work;
 
 	enum xone_dongle_fw_state fw_state;
@@ -1727,6 +1729,7 @@ static int xone_dongle_init(struct xone_dongle *dongle)
 
 	/* the chip starts with pairing disabled */
 	xone_dongle_clear_pairing(dongle);
+	dongle->autosuspended = false;
 
 	schedule_work(&dongle->load_fw_work);
 	return 0;
@@ -1956,6 +1959,7 @@ static int xone_dongle_autosuspend(struct usb_interface *intf)
 	cancel_delayed_work_sync(&dongle->pairing_work);
 	cancel_delayed_work_sync(&dongle->pairing_scan_work);
 
+	dongle->autosuspended = true;
 	err = xone_mt76_suspend_radio(&dongle->mt);
 	if (!err)
 		return 0;
@@ -2021,6 +2025,7 @@ static int xone_dongle_suspend(struct usb_interface *intf, pm_message_t message)
 static int xone_dongle_resume(struct usb_interface *intf)
 {
 	struct xone_dongle *dongle = usb_get_intfdata(intf);
+	bool runtime;
 	int err;
 
 	/* suspend stopped the firmware load: start it over */
@@ -2037,13 +2042,29 @@ static int xone_dongle_resume(struct usb_interface *intf)
 	}
 
 	xone_dongle_ignore_associations(dongle);
-	msleep(1500);
+
+	/*
+	 * A press of the pairing button wakes up the adapter and is reported
+	 * right away. If nothing takes the report, the chip can stop
+	 * responding, so don't delay the IN URBs in a runtime resume.
+	 *
+	 * A system resume can find the adapter still marked as runtime
+	 * suspended. Keep the delays then.
+	 */
+	runtime = dongle->autosuspended &&
+		  !pm_runtime_status_suspended(&dongle->mt.udev->dev);
+	dongle->autosuspended = false;
+
+	if (!runtime)
+		msleep(1500);
 
 	err = xone_dongle_submit_urbs_in(dongle);
 	if (err)
 		return err;
 
-	msleep(1000);
+	if (!runtime)
+		msleep(1000);
+
 	err = xone_mt76_resume_radio(&dongle->mt);
 	xone_dongle_accept_associations(dongle);
 	if (err)

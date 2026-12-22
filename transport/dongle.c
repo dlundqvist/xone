@@ -1705,11 +1705,31 @@ static void xone_dongle_clear_pairing(struct xone_dongle *dongle)
 	mutex_unlock(&dongle->pairing_lock);
 }
 
-/* connected clients hold a single reference */
-static void xone_dongle_clear_client_count(struct xone_dongle *dongle)
+/* only while no events are handled and the IN URBs are stopped */
+static void xone_dongle_destroy_clients(struct xone_dongle *dongle)
 {
-	if (atomic_xchg(&dongle->client_count, 0))
+	struct xone_dongle_client *client;
+	unsigned long flags;
+	int i;
+
+	for (i = 0; i < XONE_DONGLE_MAX_CLIENTS; i++) {
+		spin_lock_irqsave(&dongle->clients_lock, flags);
+		client = dongle->clients[i];
+		dongle->clients[i] = NULL;
+		spin_unlock_irqrestore(&dongle->clients_lock, flags);
+
+		if (!client)
+			continue;
+
+		gip_destroy_adapter(client->adapter);
+		kfree(client);
+	}
+
+	/* connected clients hold a single reference */
+	if (atomic_xchg(&dongle->client_count, 0)) {
 		usb_autopm_put_interface(to_usb_interface(dongle->mt.dev));
+		wake_up(&dongle->disconnect_wait);
+	}
 }
 
 static int xone_dongle_init(struct xone_dongle *dongle)
@@ -1774,9 +1794,7 @@ static int xone_dongle_power_off_clients(struct xone_dongle *dongle)
 
 static void xone_dongle_destroy(struct xone_dongle *dongle)
 {
-	struct xone_dongle_client *client;
 	struct urb *urb;
-	int i;
 
 	if (dongle->fw_state < XONE_DONGLE_FW_STATE_ERROR) {
 		pr_debug("%s: Firmware not loaded, stopping work", __func__);
@@ -1802,16 +1820,7 @@ static void xone_dongle_destroy(struct xone_dongle *dongle)
 	cancel_delayed_work_sync(&dongle->pairing_work);
 	cancel_delayed_work_sync(&dongle->pairing_scan_work);
 
-	for (i = 0; i < XONE_DONGLE_MAX_CLIENTS; i++) {
-		client = dongle->clients[i];
-		if (!client)
-			continue;
-
-		gip_destroy_adapter(client->adapter);
-		kfree(client);
-		dongle->clients[i] = NULL;
-	}
-	xone_dongle_clear_client_count(dongle);
+	xone_dongle_destroy_clients(dongle);
 	xone_dongle_clear_pairing(dongle);
 
 	usb_poison_anchored_urbs(&dongle->urbs_out_busy);
@@ -2112,13 +2121,21 @@ static int xone_dongle_pre_reset(struct usb_interface *intf)
 	if (dongle->fw_state != XONE_DONGLE_FW_STATE_READY)
 		WRITE_ONCE(dongle->fw_state, XONE_DONGLE_FW_STATE_STOP_LOADING);
 
-	/* fw load arms the handshake check and pairing when it finishes */
+	/* fw load arms the handshake check when it finishes */
 	cancel_work_sync(&dongle->load_fw_work);
+	/* keep the pairing attribute away, see xone_dongle_pairing_handler() */
+	mutex_lock(&dongle->pairing_lock);
+	WRITE_ONCE(dongle->fw_state, XONE_DONGLE_FW_STATE_STOP_LOADING);
+	mutex_unlock(&dongle->pairing_lock);
 	usb_kill_anchored_urbs(&dongle->urbs_in_busy);
 	flush_workqueue(dongle->event_wq);
 	cancel_delayed_work_sync(&dongle->handshake_work);
 	cancel_delayed_work_sync(&dongle->pairing_work);
 	cancel_delayed_work_sync(&dongle->pairing_scan_work);
+
+	/* the chip forgets the clients, so they have to associate again */
+	xone_dongle_destroy_clients(dongle);
+
 	usb_kill_anchored_urbs(&dongle->urbs_out_busy);
 
 	while ((urb = usb_get_from_anchor(&dongle->urbs_out_idle)))
@@ -2150,9 +2167,7 @@ static int xone_dongle_post_reset(struct usb_interface *intf)
 static int xone_dongle_reset_resume(struct usb_interface *intf)
 {
 	struct xone_dongle *dongle = usb_get_intfdata(intf);
-	struct xone_dongle_client *client;
 	struct urb *urb;
-	int i;
 
 	pr_debug("%s", __func__);
 
@@ -2187,15 +2202,7 @@ static int xone_dongle_reset_resume(struct usb_interface *intf)
 	cancel_delayed_work_sync(&dongle->pairing_work);
 	cancel_delayed_work_sync(&dongle->pairing_scan_work);
 
-	for (i = 0; i < XONE_DONGLE_MAX_CLIENTS; i++) {
-		client = dongle->clients[i];
-		if (!client)
-			continue;
-		gip_destroy_adapter(client->adapter);
-		kfree(client);
-		dongle->clients[i] = NULL;
-	}
-	xone_dongle_clear_client_count(dongle);
+	xone_dongle_destroy_clients(dongle);
 
 	usb_kill_anchored_urbs(&dongle->urbs_out_busy);
 

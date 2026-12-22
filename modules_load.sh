@@ -4,8 +4,6 @@ OPERATION="insmod"
 SUFFIX=".ko"
 MESSAGE="Loading"
 
-mapfile -t MODULES_TMP < modules.order
-MODULES=("${MODULES_TMP[@]}")
 LOADED_MODULES=$(lsmod | cut -d " " -f 1)
 
 is_loaded() {
@@ -17,14 +15,12 @@ if [[ $1 == "unload" ]]; then
     SUFFIX=""
     MESSAGE="Unloading"
 
-    # array reversing for rmmod
-    len=${#MODULES[@]}
-    for ((i = 0 ; i < len ; i++)); do
-        MODULES[i]=${MODULES_TMP[len - i - 1]}
-    done
+    mapfile -t MODULES < <(grep '^xone_' <<< "$LOADED_MODULES")
 
     grep -qE '(^|/)xone_wired\.o$' modules.order && is_loaded xpad && rmmod -f xpad
     is_loaded mt76x2u && rmmod -f mt76x2u
+else
+    mapfile -t MODULES < modules.order
 fi
 
 # make sure ff-memless is loaded as it exports some needed symbols

@@ -87,3 +87,28 @@ test ! -e /etc/modprobe.d/xone-blacklist.conf
 modules=$(find /lib/modules/ -name 'xone_*.ko*')
 test -z "$modules"
 assert_not grep '^xone_' /proc/modules
+
+# 4. make load / make unload switches cleanly between default and XONE_WIRED=0.
+run_logged /tmp/make-default.log make
+modprobe xpad
+modinfo -F depends xone_*.ko | tr ',' '\n' | grep -vE '^(xone_|$)' | sort -u | xargs -r modprobe -a
+run_logged /tmp/make-default-load.log make load
+is_loaded xone_gip
+is_loaded xone_dongle
+is_loaded xone_wired
+assert_not is_loaded xpad
+
+run_logged /tmp/make-dongle.log bash -c 'make XONE_WIRED=0 && make load'
+is_loaded xone_gip
+is_loaded xone_dongle
+assert_not is_loaded xone_wired
+
+modprobe xpad
+run_logged /tmp/make-dongle-reload.log make load
+is_loaded xpad
+is_loaded xone_dongle
+assert_not is_loaded xone_wired
+
+run_logged /tmp/make-unload.log make unload
+assert_not grep -q '^xone_' /proc/modules
+is_loaded xpad

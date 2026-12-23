@@ -1048,13 +1048,26 @@ static int xone_mt76_calibrate_radio(struct xone_mt76 *mt)
 	int err;
 
 	/* configure automatic gain control (AGC) */
-	xone_mt76_write_register(mt, MT_BBP(AGC, 8), 0x18365efa);
-	xone_mt76_write_register(mt, MT_BBP(AGC, 9), 0x18365efa);
+	err = xone_mt76_write_register(mt, MT_BBP(AGC, 8), 0x18365efa);
+	if (err)
+		return err;
+
+	err = xone_mt76_write_register(mt, MT_BBP(AGC, 9), 0x18365efa);
+	if (err)
+		return err;
 
 	/* reset required for reliable WLAN associations */
-	xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
-	xone_mt76_write_register(mt, MT_RF_BYPASS_0, 0);
-	xone_mt76_write_register(mt, MT_RF_SETTING_0, 0);
+	err = xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
+	if (err)
+		return err;
+
+	err = xone_mt76_write_register(mt, MT_RF_BYPASS_0, 0);
+	if (err)
+		return err;
+
+	err = xone_mt76_write_register(mt, MT_RF_SETTING_0, 0);
+	if (err)
+		return err;
 
 	err = xone_mt76_calibrate(mt, MT_MCU_CAL_TEMP_SENSOR, 0);
 	if (err)

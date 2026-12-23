@@ -235,9 +235,13 @@ static void gip_gamepad_idle_work(struct work_struct *work)
 	if (err) {
 		dev_err(&gamepad->client->dev, "%s: power off failed: %d\n",
 			__func__, err);
-		/* the point is to save the battery, so try again */
-		mod_delayed_work(system_power_efficient_wq, &gamepad->idle.work,
-				 msecs_to_jiffies(60 * 1000));
+		/*
+		 * The point is to save the battery, so try again. This does
+		 * nothing if new input has started the timeout again.
+		 */
+		queue_delayed_work(system_power_efficient_wq,
+				   &gamepad->idle.work,
+				   msecs_to_jiffies(60 * 1000));
 	}
 }
 

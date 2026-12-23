@@ -1989,7 +1989,7 @@ static int xone_dongle_autosuspend(struct usb_interface *intf)
 
 	dongle->suspended = true;
 	dongle->autosuspended = true;
-	err = xone_mt76_suspend_radio(&dongle->mt);
+	err = xone_mt76_suspend_radio(&dongle->mt, false);
 	if (!err)
 		return 0;
 
@@ -2049,7 +2049,7 @@ static int xone_dongle_suspend(struct usb_interface *intf, pm_message_t message)
 	xone_dongle_clear_pairing(dongle);
 
 	dongle->suspended = true;
-	return xone_mt76_suspend_radio(&dongle->mt);
+	return xone_mt76_suspend_radio(&dongle->mt, true);
 }
 
 static int xone_dongle_resume(struct usb_interface *intf)

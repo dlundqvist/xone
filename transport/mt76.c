@@ -1330,13 +1330,18 @@ int xone_mt76_init_radio(struct xone_mt76 *mt)
 	return err;
 }
 
-int xone_mt76_suspend_radio(struct xone_mt76 *mt)
+int xone_mt76_suspend_radio(struct xone_mt76 *mt, bool system)
 {
-	int err;
+	int err, mac_err;
 
-	err = xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
-	if (err)
-		return err;
+	/*
+	 * An autosuspend is undone if this fails. Errors don't stop a system
+	 * suspend, and waking up needs the rest, so go on in that case and
+	 * return an error at the end.
+	 */
+	mac_err = xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
+	if (mac_err && !system)
+		return mac_err;
 
 	/* enable wake-on-wireless */
 	err = xone_mt76_set_wow_enable(mt, true);
@@ -1351,6 +1356,9 @@ int xone_mt76_suspend_radio(struct xone_mt76 *mt)
 	err = xone_mt76_set_power_mode(mt, MT_RADIO_OFF_AUTO_WAKEUP);
 	if (err)
 		return err;
+
+	if (mac_err)
+		return mac_err;
 
 	dev_dbg(mt->dev, "%s: suspended\n", __func__);
 
@@ -1382,8 +1390,9 @@ int xone_mt76_resume_radio(struct xone_mt76 *mt, bool recalibrate)
 	 * init_radio(). calibrate_radio() leaves MT_MAC_SYS_CTRL with RX and
 	 * TX enabled; it is re-applied below after the channel switch.
 	 *
-	 * This isn't needed after an autosuspend, and would make controllers
-	 * and the pairing button wait.
+	 * Resuming from an autosuspend works without this and without the delay
+	 * after the channel switch. They would only make controllers and the
+	 * pairing button wait.
 	 */
 	if (recalibrate) {
 		err = xone_mt76_set_power_mode(mt, MT_RADIO_ON);
@@ -1399,7 +1408,7 @@ int xone_mt76_resume_radio(struct xone_mt76 *mt, bool recalibrate)
 	if (err)
 		return err;
 
-	/* mandatory delay after channel change */
+	/* like init_radio(), see above for autosuspend */
 	if (recalibrate)
 		msleep(1000);
 

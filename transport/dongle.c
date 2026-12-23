@@ -136,6 +136,13 @@ struct xone_dongle {
 	wait_queue_head_t disconnect_wait;
 
 	struct workqueue_struct *event_wq;
+	/* events queued or running, see xone_dongle_autosuspend() */
+	atomic_t events_pending;
+	/* the radio is suspended, and if so, whether by autosuspend */
+	bool suspended;
+	bool autosuspended;
+	/* a system resume is turning the radio back on */
+	bool system_resume;
 	struct work_struct load_fw_work;
 
 	enum xone_dongle_fw_state fw_state;
@@ -292,11 +299,22 @@ static struct gip_adapter_ops xone_dongle_adapter_ops = {
 	.set_encryption_key = xone_dongle_set_encryption_key,
 };
 
+/*
+ * The adapter doesn't work anymore, but nothing else would notice: the USB
+ * core ignores errors from resume, for example. Start over, which loads the
+ * firmware again.
+ */
+static void xone_dongle_queue_reset(struct xone_dongle *dongle)
+{
+	if (dongle->mt.udev->state != USB_STATE_NOTATTACHED)
+		usb_queue_reset_device(to_usb_interface(dongle->mt.dev));
+}
+
 static int xone_dongle_pairing_handler(struct xone_dongle *dongle, bool enable,
 				       u8 timeout_secs)
 {
 	enum xone_mt76_led_mode led;
-	int err = 0;
+	int err = 0, undo_err;
 
 	/*
 	 * Wake the adapter before talking to the chip. Not under pairing_lock:
@@ -326,8 +344,14 @@ static int xone_dongle_pairing_handler(struct xone_dongle *dongle, bool enable,
 	}
 
 	err = xone_mt76_set_pairing(&dongle->mt, enable);
-	if (err)
-		goto err_put;
+	if (err) {
+		/* it may have failed halfway, so disable it (again) */
+		undo_err = xone_mt76_set_pairing(&dongle->mt, false);
+		if (undo_err)
+			xone_dongle_queue_reset(dongle);
+		if (enable || undo_err)
+			goto err_put;
+	}
 
 	if (enable)
 		led = XONE_MT_LED_BLINK;
@@ -336,9 +360,9 @@ static int xone_dongle_pairing_handler(struct xone_dongle *dongle, bool enable,
 	else
 		led = XONE_MT_LED_OFF;
 
-	err = xone_mt76_set_led_mode(&dongle->mt, led);
-	if (err)
-		goto err_put;
+	/* not fatal, pairing has changed already */
+	if (xone_mt76_set_led_mode(&dongle->mt, led))
+		dev_err(dongle->mt.dev, "%s: set LED mode failed\n", __func__);
 
 	dev_dbg(dongle->mt.dev, "%s: enabled=%d\n", __func__, enable);
 	dongle->pairing = enable;
@@ -672,8 +696,9 @@ static int xone_dongle_free_client(struct xone_dongle *dongle,
  * (xone_dongle_slot_reaped()).
  *
  * Every path that stops the dongle must stop the producers of events (IN
- * URBs, load_fw_work), flush event_wq and only then cancel this work, so
- * that nothing can arm it again afterwards.
+ * URBs, load_fw_work), flush event_wq (or check that there are no events, see
+ * xone_dongle_autosuspend()) and only then cancel this work, so that nothing
+ * can arm it again afterwards.
  */
 static void xone_dongle_handshake_check(struct work_struct *work)
 {
@@ -955,9 +980,11 @@ static void xone_dongle_handle_event(struct work_struct *work)
 			__func__, err);
 
 handle_event_free:
+	atomic_dec(&evt->dongle->events_pending);
 	kfree(evt);
 }
 
+/* the caller must queue the event */
 static struct xone_dongle_event *
 xone_dongle_alloc_event(struct xone_dongle *dongle,
 			enum xone_dongle_event_type type)
@@ -971,6 +998,7 @@ xone_dongle_alloc_event(struct xone_dongle *dongle,
 	evt->type = type;
 	evt->dongle = dongle;
 	INIT_WORK(&evt->work, xone_dongle_handle_event);
+	atomic_inc(&dongle->events_pending);
 
 	return evt;
 }
@@ -1130,6 +1158,10 @@ static int xone_dongle_handle_client_command(struct xone_dongle *dongle,
 
 	switch (skb->data[1]) {
 	case XONE_MT_CLIENT_PAIR_REQ:
+		/* the radio isn't running yet, the reply would interfere */
+		if (atomic64_read(&dongle->assoc_ignore_until) == KTIME_MAX)
+			return 0;
+
 		if (dongle->pairing)
 			dongle->last_wlan_rx = jiffies;
 
@@ -1165,6 +1197,14 @@ static int xone_dongle_handle_client_command(struct xone_dongle *dongle,
 static int xone_dongle_handle_button(struct xone_dongle *dongle)
 {
 	struct xone_dongle_event *evt;
+
+	/*
+	 * A system resume disables pairing when it turns the radio back on.
+	 * Until it's done, the adapter can also still be marked as runtime
+	 * suspended, and enabling pairing would resume it a second time.
+	 */
+	if (READ_ONCE(dongle->system_resume))
+		return 0;
 
 	/*
 	 * Refresh last_wlan_rx immediately on a physical button press so the
@@ -1627,10 +1667,11 @@ static void xone_dongle_fw_load(struct work_struct *work)
 
 	for (int i = 0; i < 3; i++) {
 		err = xone_mt76_init_radio(mt);
-		if (err != -ETIMEDOUT)
+		if (!err || i == 2 ||
+		    dongle->mt.udev->state == USB_STATE_NOTATTACHED)
 			break;
-		dev_dbg(mt->dev, "%s: init radio timed out, retrying (%d/3)\n",
-			__func__, i + 1);
+		dev_dbg(mt->dev, "%s: init radio failed: %d, retrying (%d/2)\n",
+			__func__, err, i + 1);
 		msleep(500);
 	}
 	if (err) {
@@ -1640,41 +1681,71 @@ static void xone_dongle_fw_load(struct work_struct *work)
 	}
 
 	xone_dongle_accept_associations(dongle);
-	dongle->fw_state = XONE_DONGLE_FW_STATE_READY;
 
+	/*
+	 * If autosuspend is enabled already, changing the delay can suspend
+	 * the adapter from here, and suspend waits for this work. It refuses
+	 * to while the firmware isn't ready.
+	 */
 	device_wakeup_enable(&dongle->mt.udev->dev);
 	pm_runtime_set_autosuspend_delay(&dongle->mt.udev->dev,
 					 XONE_DONGLE_SUSPEND_DELAY);
 	usb_enable_autosuspend(dongle->mt.udev);
 
-	/*
-	* GK: Unecessary. Proper dongle suspension handles better the strict RX filter
-	* and can allow the reconnection of already paired controllers
-	*/
-	/*
-	 * xone_mt76_init_radio() ends with xone_mt76_set_pairing(false),
-	 * which sets the beacon pair flag to 0 and a more restrictive RX
-	 * filter. Already-paired controllers can still reconnect in that
-	 * state: their association requests are addressed to the adapter,
-	 * and the filter lets those through.
-	 *
-	 * Pairing is enabled here anyway, so that controllers present at
-	 * boot or after a replug are picked up without a manual button press.
-	 * The channel scan cycles through all 12 channels at 2 s each
-	 * (24 s per full cycle), so the timeout must be long enough for
-	 * at least two full cycles.  Use the default 60 s timeout.
-	 */
-	// err = xone_dongle_toggle_pairing(dongle, true);
-	// if (err)
-	// 	dev_err(mt->dev, "%s: enable pairing failed: %d\n",
-	// 		__func__, err);
+	dongle->fw_state = XONE_DONGLE_FW_STATE_READY;
 
+	/*
+	 * Pairing stays disabled. Already-paired controllers can still
+	 * connect: their association requests are addressed to the adapter,
+	 * and the more restrictive RX filter lets those through.
+	 */
 	xone_dongle_restart_handshake_check(dongle);
 	return;
 
 err_init_urbs:
 	dongle->fw_state = XONE_DONGLE_FW_STATE_ERROR;
 	dev_err(mt->dev, "%s: init URBs failed: %d\n", __func__, err);
+}
+
+/*
+ * Forget about pairing that was interrupted, i.e. after its timeout has been
+ * cancelled, and drop the reference that enabling it took.
+ */
+static void xone_dongle_clear_pairing(struct xone_dongle *dongle)
+{
+	mutex_lock(&dongle->pairing_lock);
+	if (dongle->pairing) {
+		dongle->pairing = false;
+		usb_autopm_put_interface(to_usb_interface(dongle->mt.dev));
+	}
+	mutex_unlock(&dongle->pairing_lock);
+}
+
+/* only while no events are handled and the IN URBs are stopped */
+static void xone_dongle_destroy_clients(struct xone_dongle *dongle)
+{
+	struct xone_dongle_client *client;
+	unsigned long flags;
+	int i;
+
+	for (i = 0; i < XONE_DONGLE_MAX_CLIENTS; i++) {
+		spin_lock_irqsave(&dongle->clients_lock, flags);
+		client = dongle->clients[i];
+		dongle->clients[i] = NULL;
+		spin_unlock_irqrestore(&dongle->clients_lock, flags);
+
+		if (!client)
+			continue;
+
+		gip_destroy_adapter(client->adapter);
+		kfree(client);
+	}
+
+	/* connected clients hold a single reference */
+	if (atomic_xchg(&dongle->client_count, 0)) {
+		usb_autopm_put_interface(to_usb_interface(dongle->mt.dev));
+		wake_up(&dongle->disconnect_wait);
+	}
 }
 
 static int xone_dongle_init(struct xone_dongle *dongle)
@@ -1691,6 +1762,11 @@ static int xone_dongle_init(struct xone_dongle *dongle)
 	mutex_lock(&dongle->pairing_lock);
 	WRITE_ONCE(dongle->fw_state, XONE_DONGLE_FW_STATE_PENDING);
 	mutex_unlock(&dongle->pairing_lock);
+
+	/* the chip starts with pairing disabled */
+	xone_dongle_clear_pairing(dongle);
+	dongle->suspended = false;
+	dongle->autosuspended = false;
 
 	schedule_work(&dongle->load_fw_work);
 	return 0;
@@ -1735,9 +1811,7 @@ static int xone_dongle_power_off_clients(struct xone_dongle *dongle)
 
 static void xone_dongle_destroy(struct xone_dongle *dongle)
 {
-	struct xone_dongle_client *client;
 	struct urb *urb;
-	int i;
 
 	if (dongle->fw_state < XONE_DONGLE_FW_STATE_ERROR) {
 		pr_debug("%s: Firmware not loaded, stopping work", __func__);
@@ -1763,15 +1837,8 @@ static void xone_dongle_destroy(struct xone_dongle *dongle)
 	cancel_delayed_work_sync(&dongle->pairing_work);
 	cancel_delayed_work_sync(&dongle->pairing_scan_work);
 
-	for (i = 0; i < XONE_DONGLE_MAX_CLIENTS; i++) {
-		client = dongle->clients[i];
-		if (!client)
-			continue;
-
-		gip_destroy_adapter(client->adapter);
-		kfree(client);
-		dongle->clients[i] = NULL;
-	}
+	xone_dongle_destroy_clients(dongle);
+	xone_dongle_clear_pairing(dongle);
 
 	usb_poison_anchored_urbs(&dongle->urbs_out_busy);
 
@@ -1870,10 +1937,81 @@ static void xone_dongle_disconnect(struct usb_interface *intf)
 	usb_set_intfdata(intf, NULL);
 }
 
+static int xone_dongle_submit_urbs_in(struct xone_dongle *dongle)
+{
+	struct urb *urb;
+	int err;
+
+	while ((urb = usb_get_from_anchor(&dongle->urbs_in_idle))) {
+		usb_anchor_urb(urb, &dongle->urbs_in_busy);
+		err = usb_submit_urb(urb, GFP_KERNEL);
+		if (err)
+			xone_dongle_park_urb_in(dongle, urb);
+
+		usb_free_urb(urb);
+		if (err)
+			return err;
+	}
+
+	return 0;
+}
+
+static int xone_dongle_resume(struct usb_interface *intf);
+
+/*
+ * Clients and pairing hold a runtime PM reference, so there are none here.
+ *
+ * Events can take such a reference, which waits for this suspend to finish:
+ * never wait for them, stay awake instead. The USB core doesn't resume an
+ * interface that failed to suspend, so try to undo everything on failure.
+ */
+static int xone_dongle_autosuspend(struct usb_interface *intf)
+{
+	struct xone_dongle *dongle = usb_get_intfdata(intf);
+	int err;
+
+	/* the IN URBs are the only source of events */
+	usb_kill_anchored_urbs(&dongle->urbs_in_busy);
+	if (atomic_read(&dongle->events_pending)) {
+		err = xone_dongle_submit_urbs_in(dongle);
+		if (err) {
+			dev_err(dongle->mt.dev, "%s: submit failed: %d\n",
+				__func__, err);
+			xone_dongle_queue_reset(dongle);
+		}
+		return -EBUSY;
+	}
+
+	cancel_delayed_work_sync(&dongle->handshake_work);
+	usb_kill_anchored_urbs(&dongle->urbs_out_busy);
+	cancel_delayed_work_sync(&dongle->pairing_work);
+	cancel_delayed_work_sync(&dongle->pairing_scan_work);
+
+	dongle->suspended = true;
+	dongle->autosuspended = true;
+	err = xone_mt76_suspend_radio(&dongle->mt, false);
+	if (!err)
+		return 0;
+
+	dev_err(dongle->mt.dev, "%s: suspend radio failed: %d\n",
+		__func__, err);
+	err = xone_dongle_resume(intf);
+	if (err)
+		dev_err(dongle->mt.dev, "%s: resume failed: %d\n",
+			__func__, err);
+
+	return -EBUSY;
+}
+
 static int xone_dongle_suspend(struct usb_interface *intf, pm_message_t message)
 {
 	struct xone_dongle *dongle = usb_get_intfdata(intf);
 	int err;
+
+	/* the adapter isn't idle while its firmware is being loaded */
+	if (PMSG_IS_AUTO(message) &&
+	    READ_ONCE(dongle->fw_state) == XONE_DONGLE_FW_STATE_PENDING)
+		return -EBUSY;
 
 	/*
 	 * Don't let a firmware load run on while the device is suspended.
@@ -1892,6 +2030,9 @@ static int xone_dongle_suspend(struct usb_interface *intf, pm_message_t message)
 		return 0;
 	}
 
+	if (PMSG_IS_AUTO(message))
+		return xone_dongle_autosuspend(intf);
+
 	err = xone_dongle_power_off_clients(dongle);
 	if (err)
 		dev_err(dongle->mt.dev, "%s: power off failed: %d\n",
@@ -1904,14 +2045,17 @@ static int xone_dongle_suspend(struct usb_interface *intf, pm_message_t message)
 	usb_kill_anchored_urbs(&dongle->urbs_out_busy);
 	cancel_delayed_work_sync(&dongle->pairing_work);
 	cancel_delayed_work_sync(&dongle->pairing_scan_work);
+	/* resume disables pairing in the chip */
+	xone_dongle_clear_pairing(dongle);
 
-	return xone_mt76_suspend_radio(&dongle->mt);
+	dongle->suspended = true;
+	return xone_mt76_suspend_radio(&dongle->mt, true);
 }
 
 static int xone_dongle_resume(struct usb_interface *intf)
 {
 	struct xone_dongle *dongle = usb_get_intfdata(intf);
-	struct urb *urb;
+	bool runtime;
 	int err;
 
 	/* suspend stopped the firmware load: start it over */
@@ -1927,25 +2071,46 @@ static int xone_dongle_resume(struct usb_interface *intf)
 		return 0;
 	}
 
+	/*
+	 * An event handled between a system resume and the PM core taking note
+	 * of it resumes the adapter again.
+	 */
+	if (!dongle->suspended)
+		return 0;
+
+	dongle->suspended = false;
 	xone_dongle_ignore_associations(dongle);
-	msleep(1500);
 
-	while ((urb = usb_get_from_anchor(&dongle->urbs_in_idle))) {
-		usb_anchor_urb(urb, &dongle->urbs_in_busy);
-		err = usb_submit_urb(urb, GFP_KERNEL);
-		if (err)
-			xone_dongle_park_urb_in(dongle, urb);
+	/*
+	 * A system resume can find the adapter still marked as runtime
+	 * suspended.
+	 */
+	runtime = dongle->autosuspended &&
+		  !pm_runtime_status_suspended(&dongle->mt.udev->dev);
+	dongle->autosuspended = false;
+	WRITE_ONCE(dongle->system_resume, !runtime);
 
-		usb_free_urb(urb);
-		if (err)
-			return err;
-	}
-
-	msleep(1000);
-	err = xone_mt76_resume_radio(&dongle->mt);
-	xone_dongle_accept_associations(dongle);
+	/*
+	 * The chip can have something to report right away, e.g. that the
+	 * pairing button was pressed or that a controller is gone. If nothing
+	 * takes the report, it can stop responding or drop off the bus.
+	 */
+	err = xone_dongle_submit_urbs_in(dongle);
 	if (err)
+		goto out;
+
+	/* a runtime resume works without this delay */
+	if (!runtime)
+		msleep(2500);
+
+	err = xone_mt76_resume_radio(&dongle->mt, !runtime);
+	xone_dongle_accept_associations(dongle);
+out:
+	WRITE_ONCE(dongle->system_resume, false);
+	if (err) {
+		xone_dongle_queue_reset(dongle);
 		return err;
+	}
 
 	xone_dongle_restart_handshake_check(dongle);
 
@@ -1989,13 +2154,21 @@ static int xone_dongle_pre_reset(struct usb_interface *intf)
 	if (dongle->fw_state != XONE_DONGLE_FW_STATE_READY)
 		WRITE_ONCE(dongle->fw_state, XONE_DONGLE_FW_STATE_STOP_LOADING);
 
-	/* fw load arms the handshake check and pairing when it finishes */
+	/* fw load arms the handshake check when it finishes */
 	cancel_work_sync(&dongle->load_fw_work);
+	/* keep the pairing attribute away, see xone_dongle_pairing_handler() */
+	mutex_lock(&dongle->pairing_lock);
+	WRITE_ONCE(dongle->fw_state, XONE_DONGLE_FW_STATE_STOP_LOADING);
+	mutex_unlock(&dongle->pairing_lock);
 	usb_kill_anchored_urbs(&dongle->urbs_in_busy);
 	flush_workqueue(dongle->event_wq);
 	cancel_delayed_work_sync(&dongle->handshake_work);
 	cancel_delayed_work_sync(&dongle->pairing_work);
 	cancel_delayed_work_sync(&dongle->pairing_scan_work);
+
+	/* the chip forgets the clients, so they have to associate again */
+	xone_dongle_destroy_clients(dongle);
+
 	usb_kill_anchored_urbs(&dongle->urbs_out_busy);
 
 	while ((urb = usb_get_from_anchor(&dongle->urbs_out_idle)))
@@ -2027,9 +2200,7 @@ static int xone_dongle_post_reset(struct usb_interface *intf)
 static int xone_dongle_reset_resume(struct usb_interface *intf)
 {
 	struct xone_dongle *dongle = usb_get_intfdata(intf);
-	struct xone_dongle_client *client;
 	struct urb *urb;
-	int i;
 
 	pr_debug("%s", __func__);
 
@@ -2064,15 +2235,7 @@ static int xone_dongle_reset_resume(struct usb_interface *intf)
 	cancel_delayed_work_sync(&dongle->pairing_work);
 	cancel_delayed_work_sync(&dongle->pairing_scan_work);
 
-	for (i = 0; i < XONE_DONGLE_MAX_CLIENTS; i++) {
-		client = dongle->clients[i];
-		if (!client)
-			continue;
-		gip_destroy_adapter(client->adapter);
-		kfree(client);
-		dongle->clients[i] = NULL;
-	}
-	atomic_set(&dongle->client_count, 0);
+	xone_dongle_destroy_clients(dongle);
 
 	usb_kill_anchored_urbs(&dongle->urbs_out_busy);
 
@@ -2085,7 +2248,6 @@ static int xone_dongle_reset_resume(struct usb_interface *intf)
 		usb_free_urb(urb);
 	}
 
-	dongle->pairing = false;
 	dongle->pairing_scan_idx = 0;
 	dongle->last_wlan_rx = 0;
 

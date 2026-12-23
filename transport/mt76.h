@@ -86,8 +86,8 @@ void xone_mt76_init(struct xone_mt76 *mt);
 void xone_mt76_handle_response(struct xone_mt76 *mt, u8 seq);
 int xone_mt76_load_firmware(struct xone_mt76 *mt, const struct firmware *fw);
 int xone_mt76_init_radio(struct xone_mt76 *mt);
-int xone_mt76_suspend_radio(struct xone_mt76 *mt);
-int xone_mt76_resume_radio(struct xone_mt76 *mt);
+int xone_mt76_suspend_radio(struct xone_mt76 *mt, bool system);
+int xone_mt76_resume_radio(struct xone_mt76 *mt, bool recalibrate);
 int xone_mt76_switch_channel(struct xone_mt76 *mt,
 			     struct xone_mt76_channel *chan);
 int xone_mt76_set_pairing(struct xone_mt76 *mt, bool enable);

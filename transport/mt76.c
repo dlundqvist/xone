@@ -112,7 +112,7 @@ static u32 xone_mt76_read_register(struct xone_mt76 *mt, u32 addr)
 	return val;
 }
 
-static void xone_mt76_write_register(struct xone_mt76 *mt, u32 addr, u32 val)
+static int xone_mt76_write_register(struct xone_mt76 *mt, u32 addr, u32 val)
 {
 	u8 req = MT_VEND_MULTI_WRITE;
 	int ret;
@@ -128,12 +128,14 @@ static void xone_mt76_write_register(struct xone_mt76 *mt, u32 addr, u32 val)
 			      USB_DIR_OUT | USB_TYPE_VENDOR, addr >> 16, addr,
 			      &mt->control_data, sizeof(mt->control_data),
 			      XONE_MT_USB_TIMEOUT);
-	if (ret != sizeof(mt->control_data))
+	if (ret == sizeof(mt->control_data))
+		return 0;
+
+	if (ret >= 0)
 		ret = -EREMOTEIO;
 
-	if (ret < 0)
-		dev_err(mt->dev, "%s: control message failed: %d\n",
-			__func__, ret);
+	dev_err(mt->dev, "%s: control message failed: %d\n", __func__, ret);
+	return ret;
 }
 
 static int xone_mt76_load_ivb(struct xone_mt76 *mt)
@@ -1032,13 +1034,18 @@ static int xone_mt76_calibrate_crystal(struct xone_mt76 *mt)
 
 	val = (val & GENMASK(6, 0)) + offset;
 	ctrl = xone_mt76_read_register(mt, MT_XO_CTRL5 | MT_VEND_TYPE_CFG);
-	xone_mt76_write_register(mt, MT_XO_CTRL5 | MT_VEND_TYPE_CFG,
-				 (ctrl & ~MT_XO_CTRL5_C2_VAL) | (val << 8));
-	xone_mt76_write_register(mt, MT_XO_CTRL6 | MT_VEND_TYPE_CFG,
-				 MT_XO_CTRL6_C2_CTRL);
-	xone_mt76_write_register(mt, MT_CMB_CTRL, 0x0091a7ff);
+	err = xone_mt76_write_register(mt, MT_XO_CTRL5 | MT_VEND_TYPE_CFG,
+				       (ctrl & ~MT_XO_CTRL5_C2_VAL) |
+				       (val << 8));
+	if (err)
+		return err;
 
-	return 0;
+	err = xone_mt76_write_register(mt, MT_XO_CTRL6 | MT_VEND_TYPE_CFG,
+				       MT_XO_CTRL6_C2_CTRL);
+	if (err)
+		return err;
+
+	return xone_mt76_write_register(mt, MT_CMB_CTRL, 0x0091a7ff);
 }
 
 static int xone_mt76_calibrate_radio(struct xone_mt76 *mt)
@@ -1046,13 +1053,26 @@ static int xone_mt76_calibrate_radio(struct xone_mt76 *mt)
 	int err;
 
 	/* configure automatic gain control (AGC) */
-	xone_mt76_write_register(mt, MT_BBP(AGC, 8), 0x18365efa);
-	xone_mt76_write_register(mt, MT_BBP(AGC, 9), 0x18365efa);
+	err = xone_mt76_write_register(mt, MT_BBP(AGC, 8), 0x18365efa);
+	if (err)
+		return err;
+
+	err = xone_mt76_write_register(mt, MT_BBP(AGC, 9), 0x18365efa);
+	if (err)
+		return err;
 
 	/* reset required for reliable WLAN associations */
-	xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
-	xone_mt76_write_register(mt, MT_RF_BYPASS_0, 0);
-	xone_mt76_write_register(mt, MT_RF_SETTING_0, 0);
+	err = xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
+	if (err)
+		return err;
+
+	err = xone_mt76_write_register(mt, MT_RF_BYPASS_0, 0);
+	if (err)
+		return err;
+
+	err = xone_mt76_write_register(mt, MT_RF_SETTING_0, 0);
+	if (err)
+		return err;
 
 	err = xone_mt76_calibrate(mt, MT_MCU_CAL_TEMP_SENSOR, 0);
 	if (err)
@@ -1066,11 +1086,9 @@ static int xone_mt76_calibrate_radio(struct xone_mt76 *mt)
 	if (err)
 		return err;
 
-	xone_mt76_write_register(mt, MT_MAC_SYS_CTRL,
-				 MT_MAC_SYS_CTRL_ENABLE_RX |
-				 MT_MAC_SYS_CTRL_ENABLE_TX);
-
-	return 0;
+	return xone_mt76_write_register(mt, MT_MAC_SYS_CTRL,
+					MT_MAC_SYS_CTRL_ENABLE_RX |
+					MT_MAC_SYS_CTRL_ENABLE_TX);
 }
 
 static void xone_mt76_init_registers(struct xone_mt76 *mt)
@@ -1317,11 +1335,18 @@ int xone_mt76_init_radio(struct xone_mt76 *mt)
 	return err;
 }
 
-int xone_mt76_suspend_radio(struct xone_mt76 *mt)
+int xone_mt76_suspend_radio(struct xone_mt76 *mt, bool system)
 {
-	int err;
+	int err, mac_err;
 
-	xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
+	/*
+	 * An autosuspend is undone if this fails. Errors don't stop a system
+	 * suspend, and waking up needs the rest, so go on in that case and
+	 * return an error at the end.
+	 */
+	mac_err = xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
+	if (mac_err && !system)
+		return mac_err;
 
 	/* enable wake-on-wireless */
 	err = xone_mt76_set_wow_enable(mt, true);
@@ -1337,12 +1362,15 @@ int xone_mt76_suspend_radio(struct xone_mt76 *mt)
 	if (err)
 		return err;
 
+	if (mac_err)
+		return mac_err;
+
 	dev_dbg(mt->dev, "%s: suspended\n", __func__);
 
 	return 0;
 }
 
-int xone_mt76_resume_radio(struct xone_mt76 *mt)
+int xone_mt76_resume_radio(struct xone_mt76 *mt, bool recalibrate)
 {
 	int err;
 
@@ -1366,29 +1394,38 @@ int xone_mt76_resume_radio(struct xone_mt76 *mt)
 	 * Restore the radio power mode and redo the calibration, mirroring
 	 * init_radio(). calibrate_radio() leaves MT_MAC_SYS_CTRL with RX and
 	 * TX enabled; it is re-applied below after the channel switch.
+	 *
+	 * Resuming from an autosuspend works without this and without the delay
+	 * after the channel switch. They would only make controllers and the
+	 * pairing button wait.
 	 */
-	err = xone_mt76_set_power_mode(mt, MT_RADIO_ON);
-	if (err)
-		return err;
+	if (recalibrate) {
+		err = xone_mt76_set_power_mode(mt, MT_RADIO_ON);
+		if (err)
+			return err;
 
-	err = xone_mt76_calibrate_radio(mt);
-	if (err)
-		return err;
+		err = xone_mt76_calibrate_radio(mt);
+		if (err)
+			return err;
+	}
 
 	err = xone_mt76_switch_channel(mt, mt->channel);
 	if (err)
 		return err;
 
-	/* mandatory delay after channel change */
-	msleep(1000);
+	/* like init_radio(), see above for autosuspend */
+	if (recalibrate)
+		msleep(1000);
 
 	err = xone_mt76_set_pairing(mt, false);
 	if (err)
 		return err;
 
-	xone_mt76_write_register(mt, MT_MAC_SYS_CTRL,
-				 MT_MAC_SYS_CTRL_ENABLE_RX |
-				 MT_MAC_SYS_CTRL_ENABLE_TX);
+	err = xone_mt76_write_register(mt, MT_MAC_SYS_CTRL,
+				       MT_MAC_SYS_CTRL_ENABLE_RX |
+				       MT_MAC_SYS_CTRL_ENABLE_TX);
+	if (err)
+		return err;
 
 	dev_dbg(mt->dev, "%s: resumed\n", __func__);
 
@@ -1452,10 +1489,10 @@ int xone_mt76_set_pairing(struct xone_mt76 *mt, bool enable)
 {
 	int err;
 
-	if (enable)
-		xone_mt76_write_register(mt, MT_RX_FILTR_CFG, 0x014f13);
-	else
-		xone_mt76_write_register(mt, MT_RX_FILTR_CFG, 0x017f17);
+	err = xone_mt76_write_register(mt, MT_RX_FILTR_CFG,
+				       enable ? 0x014f13 : 0x017f17);
+	if (err)
+		return err;
 
 	err = xone_mt76_write_beacon(mt, enable);
 	if (err)
@@ -1465,14 +1502,12 @@ int xone_mt76_set_pairing(struct xone_mt76 *mt, bool enable)
 	/* enable target beacon transmission time (TBTT) timer */
 	/* set TSF timer to AP mode */
 	/* activate beacon transmission */
-	xone_mt76_write_register(mt, MT_BEACON_TIME_CFG,
-				 MT_BEACON_TIME_CFG_BEACON_TX |
-				 MT_BEACON_TIME_CFG_TBTT_EN |
-				 MT_BEACON_TIME_CFG_SYNC_MODE |
-				 MT_BEACON_TIME_CFG_TIMER_EN |
-				 FIELD_PREP(MT_BEACON_TIME_CFG_INTVAL, 0x0640));
-
-	return 0;
+	return xone_mt76_write_register(
+		mt, MT_BEACON_TIME_CFG,
+		MT_BEACON_TIME_CFG_BEACON_TX | MT_BEACON_TIME_CFG_TBTT_EN |
+			MT_BEACON_TIME_CFG_SYNC_MODE |
+			MT_BEACON_TIME_CFG_TIMER_EN |
+			FIELD_PREP(MT_BEACON_TIME_CFG_INTVAL, 0x0640));
 }
 
 int xone_mt76_pair_client(struct xone_mt76 *mt, u8 *addr)

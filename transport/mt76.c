@@ -1034,13 +1034,18 @@ static int xone_mt76_calibrate_crystal(struct xone_mt76 *mt)
 
 	val = (val & GENMASK(6, 0)) + offset;
 	ctrl = xone_mt76_read_register(mt, MT_XO_CTRL5 | MT_VEND_TYPE_CFG);
-	xone_mt76_write_register(mt, MT_XO_CTRL5 | MT_VEND_TYPE_CFG,
-				 (ctrl & ~MT_XO_CTRL5_C2_VAL) | (val << 8));
-	xone_mt76_write_register(mt, MT_XO_CTRL6 | MT_VEND_TYPE_CFG,
-				 MT_XO_CTRL6_C2_CTRL);
-	xone_mt76_write_register(mt, MT_CMB_CTRL, 0x0091a7ff);
+	err = xone_mt76_write_register(mt, MT_XO_CTRL5 | MT_VEND_TYPE_CFG,
+				       (ctrl & ~MT_XO_CTRL5_C2_VAL) |
+				       (val << 8));
+	if (err)
+		return err;
 
-	return 0;
+	err = xone_mt76_write_register(mt, MT_XO_CTRL6 | MT_VEND_TYPE_CFG,
+				       MT_XO_CTRL6_C2_CTRL);
+	if (err)
+		return err;
+
+	return xone_mt76_write_register(mt, MT_CMB_CTRL, 0x0091a7ff);
 }
 
 static int xone_mt76_calibrate_radio(struct xone_mt76 *mt)

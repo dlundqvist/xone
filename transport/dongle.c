@@ -2082,27 +2082,26 @@ static int xone_dongle_resume(struct usb_interface *intf)
 	xone_dongle_ignore_associations(dongle);
 
 	/*
-	 * A press of the pairing button wakes up the adapter and is reported
-	 * right away. If nothing takes the report, the chip can stop
-	 * responding, so don't delay the IN URBs in a runtime resume.
-	 *
 	 * A system resume can find the adapter still marked as runtime
-	 * suspended. Keep the delays then.
+	 * suspended.
 	 */
 	runtime = dongle->autosuspended &&
 		  !pm_runtime_status_suspended(&dongle->mt.udev->dev);
 	dongle->autosuspended = false;
 	WRITE_ONCE(dongle->system_resume, !runtime);
 
-	if (!runtime)
-		msleep(1500);
-
+	/*
+	 * The chip can have something to report right away, e.g. that the
+	 * pairing button was pressed or that a controller is gone. If nothing
+	 * takes the report, it can stop responding or drop off the bus.
+	 */
 	err = xone_dongle_submit_urbs_in(dongle);
 	if (err)
 		goto out;
 
+	/* a runtime resume works without this delay */
 	if (!runtime)
-		msleep(1000);
+		msleep(2500);
 
 	err = xone_mt76_resume_radio(&dongle->mt, !runtime);
 	xone_dongle_accept_associations(dongle);

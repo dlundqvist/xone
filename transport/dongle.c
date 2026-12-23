@@ -2104,7 +2104,7 @@ static int xone_dongle_resume(struct usb_interface *intf)
 	if (!runtime)
 		msleep(1000);
 
-	err = xone_mt76_resume_radio(&dongle->mt);
+	err = xone_mt76_resume_radio(&dongle->mt, !runtime);
 	xone_dongle_accept_associations(dongle);
 out:
 	WRITE_ONCE(dongle->system_resume, false);

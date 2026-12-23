@@ -1344,7 +1344,7 @@ int xone_mt76_suspend_radio(struct xone_mt76 *mt)
 	return 0;
 }
 
-int xone_mt76_resume_radio(struct xone_mt76 *mt)
+int xone_mt76_resume_radio(struct xone_mt76 *mt, bool recalibrate)
 {
 	int err;
 
@@ -1368,21 +1368,27 @@ int xone_mt76_resume_radio(struct xone_mt76 *mt)
 	 * Restore the radio power mode and redo the calibration, mirroring
 	 * init_radio(). calibrate_radio() leaves MT_MAC_SYS_CTRL with RX and
 	 * TX enabled; it is re-applied below after the channel switch.
+	 *
+	 * This isn't needed after an autosuspend, and would make controllers
+	 * and the pairing button wait.
 	 */
-	err = xone_mt76_set_power_mode(mt, MT_RADIO_ON);
-	if (err)
-		return err;
+	if (recalibrate) {
+		err = xone_mt76_set_power_mode(mt, MT_RADIO_ON);
+		if (err)
+			return err;
 
-	err = xone_mt76_calibrate_radio(mt);
-	if (err)
-		return err;
+		err = xone_mt76_calibrate_radio(mt);
+		if (err)
+			return err;
+	}
 
 	err = xone_mt76_switch_channel(mt, mt->channel);
 	if (err)
 		return err;
 
 	/* mandatory delay after channel change */
-	msleep(1000);
+	if (recalibrate)
+		msleep(1000);
 
 	err = xone_mt76_set_pairing(mt, false);
 	if (err)

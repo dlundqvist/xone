@@ -148,6 +148,8 @@ struct gip_gamepad_rumble {
 	struct gip_gamepad_pkt_rumble pkt;
 
 	struct gip_gamepad *parent;
+	/* the gamepad is being removed, don't start the timer again */
+	bool stopped;
 };
 
 struct gip_gamepad {
@@ -167,6 +169,7 @@ struct gip_gamepad {
 		struct delayed_work work;
 		struct gip_gamepad_pkt_input ref;
 		u8 paddles;
+		u8 share;
 	} idle;
 };
 
@@ -232,9 +235,13 @@ static void gip_gamepad_idle_work(struct work_struct *work)
 	if (err) {
 		dev_err(&gamepad->client->dev, "%s: power off failed: %d\n",
 			__func__, err);
-		/* the point is to save the battery, so try again */
-		mod_delayed_work(system_power_efficient_wq, &gamepad->idle.work,
-				 msecs_to_jiffies(60 * 1000));
+		/*
+		 * The point is to save the battery, so try again. This does
+		 * nothing if new input has started the timeout again.
+		 */
+		queue_delayed_work(system_power_efficient_wq,
+				   &gamepad->idle.work,
+				   msecs_to_jiffies(60 * 1000));
 	}
 }
 
@@ -275,7 +282,7 @@ static int gip_gamepad_queue_rumble(struct input_dev *dev, void *data,
 	rumble->pkt.right = mag_right * GIP_GP_RUMBLE_MAX / U16_MAX;
 
 	/* delay rumble to work around firmware bug */
-	if (!timer_pending(&rumble->timer))
+	if (!rumble->stopped && !timer_pending(&rumble->timer))
 		mod_timer(&rumble->timer, rumble->last + GIP_GP_RUMBLE_DELAY);
 
 	spin_unlock_irqrestore(&rumble->lock, flags);
@@ -487,6 +494,8 @@ static int gip_gamepad_op_input(struct gip_client *client, void *data, u32 len)
 	struct input_dev *dev = gamepad->input.dev;
 	u16 buttons;
 	u8 share_offset = GIP_GP_BTN_SHARE_OFFSET;
+	u8 share = 0;
+	bool active;
 
 	if (len < sizeof(*pkt))
 		return -EINVAL;
@@ -501,8 +510,8 @@ static int gip_gamepad_op_input(struct gip_client *client, void *data, u32 len)
 		if (len < share_offset)
 			return -EINVAL;
 
-		input_report_key(dev, KEY_RECORD,
-				 ((u8 *)data)[len - share_offset]);
+		share = ((u8 *)data)[len - share_offset];
+		input_report_key(dev, KEY_RECORD, share);
 	}
 
 	input_report_key(dev, BTN_START, buttons & GIP_GP_BTN_MENU);
@@ -578,7 +587,16 @@ static int gip_gamepad_op_input(struct gip_client *client, void *data, u32 len)
 					 !!(buttons & GIP_GP_BTN_DPAD_U));
 	input_sync(dev);
 
-	if (gip_gamepad_idle_activity(gamepad, pkt))
+	active = gip_gamepad_idle_activity(gamepad, pkt);
+	if (share != gamepad->idle.share) {
+		gamepad->idle.share = share;
+		active = true;
+	}
+	if (report_paddles && paddles != gamepad->idle.paddles) {
+		gamepad->idle.paddles = paddles;
+		active = true;
+	}
+	if (active)
 		gip_gamepad_idle_touch(gamepad);
 
 	return 0;
@@ -642,8 +660,14 @@ static int gip_gamepad_probe(struct gip_client *client)
 static void gip_gamepad_remove(struct gip_client *client)
 {
 	struct gip_gamepad *gamepad = dev_get_drvdata(&client->dev);
+	unsigned long flags;
 
 	cancel_delayed_work_sync(&gamepad->idle.work);
+
+	/* unregistering the input device later stops effects still playing */
+	spin_lock_irqsave(&gamepad->rumble.lock, flags);
+	gamepad->rumble.stopped = true;
+	spin_unlock_irqrestore(&gamepad->rumble.lock, flags);
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6,15,0)
 	del_timer_sync(&gamepad->rumble.timer);

@@ -20,14 +20,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: 'Enable KVM access'
-        run: sudo chmod 666 /dev/kvm
-
       - name: 'Install Nix'
-        uses: 'NixOS/nix-installer-action@main'
-
-      - name: 'Enable Magic Nix Cache'
-        uses: 'DeterminateSystems/magic-nix-cache-action@main'
+        uses: 'NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78' # v1.1.1
 
       - name: 'Build VM test driver'
         run: nix build .#vm-test -L

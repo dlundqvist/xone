@@ -31,6 +31,9 @@ module_param_named(fw_override, fw_override_pid, ushort, 0600);
 
 #define XONE_DONGLE_MAX_CLIENTS 16
 
+/* first-generation adapter */
+#define XONE_DONGLE_PID_GEN1 0x02e6
+
 /* autosuspend delay in ms */
 //GK: Reduced to 6s instead of 60s
 #define XONE_DONGLE_SUSPEND_DELAY 6000
@@ -1688,9 +1691,11 @@ static void xone_dongle_fw_load(struct work_struct *work)
 	 * to while the firmware isn't ready.
 	 */
 	device_wakeup_enable(&dongle->mt.udev->dev);
-	pm_runtime_set_autosuspend_delay(&dongle->mt.udev->dev,
-					 XONE_DONGLE_SUSPEND_DELAY);
-	usb_enable_autosuspend(dongle->mt.udev);
+	if (dongle->product != XONE_DONGLE_PID_GEN1) {
+		pm_runtime_set_autosuspend_delay(&dongle->mt.udev->dev,
+						 XONE_DONGLE_SUSPEND_DELAY);
+		usb_enable_autosuspend(dongle->mt.udev);
+	}
 
 	dongle->fw_state = XONE_DONGLE_FW_STATE_READY;
 
@@ -1911,6 +1916,15 @@ static int xone_dongle_probe(struct usb_interface *intf,
 
 	/* enable USB remote wakeup and autosuspend */
 	intf->needs_remote_wakeup = true;
+
+	/*
+	 * Paired controllers were reported not to reconnect to this adapter
+	 * once it can autosuspend. Hold a reference until disconnect, so that
+	 * it stays awake even if userspace enables autosuspend.
+	 */
+	if (dongle->product == XONE_DONGLE_PID_GEN1)
+		usb_autopm_get_interface_no_resume(intf);
+
 	return 0;
 }
 
@@ -1932,6 +1946,10 @@ static void xone_dongle_disconnect(struct usb_interface *intf)
 			dev_dbg(dongle->mt.dev, "%s: power off failed: %d\n",
 				__func__, err);
 	}
+
+	/* see xone_dongle_probe() */
+	if (dongle->product == XONE_DONGLE_PID_GEN1)
+		usb_autopm_put_interface_no_suspend(intf);
 
 	xone_dongle_destroy(dongle);
 	usb_set_intfdata(intf, NULL);

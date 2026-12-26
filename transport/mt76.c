@@ -90,10 +90,10 @@ static int xone_mt76_read_register(struct xone_mt76 *mt, u32 addr, u32 *val)
 
 	ret = usb_control_msg(mt->udev, usb_rcvctrlpipe(mt->udev, 0), req,
 			      USB_DIR_IN | USB_TYPE_VENDOR, addr >> 16, addr,
-			      &mt->control_data, sizeof(mt->control_data),
+			      mt->control_data, sizeof(*mt->control_data),
 			      XONE_MT_USB_TIMEOUT);
-	if (ret == sizeof(mt->control_data)) {
-		*val = le32_to_cpu(mt->control_data);
+	if (ret == sizeof(*mt->control_data)) {
+		*val = le32_to_cpu(*mt->control_data);
 		return 0;
 	}
 
@@ -114,13 +114,13 @@ static int xone_mt76_write_register(struct xone_mt76 *mt, u32 addr, u32 val)
 		addr &= ~MT_VEND_TYPE_CFG;
 	}
 
-	mt->control_data = cpu_to_le32(val);
+	*mt->control_data = cpu_to_le32(val);
 
 	ret = usb_control_msg(mt->udev, usb_sndctrlpipe(mt->udev, 0), req,
 			      USB_DIR_OUT | USB_TYPE_VENDOR, addr >> 16, addr,
-			      &mt->control_data, sizeof(mt->control_data),
+			      mt->control_data, sizeof(*mt->control_data),
 			      XONE_MT_USB_TIMEOUT);
-	if (ret == sizeof(mt->control_data))
+	if (ret == sizeof(*mt->control_data))
 		return 0;
 
 	if (ret >= 0)
@@ -241,10 +241,17 @@ void xone_mt76_prep_command(struct sk_buff *skb, enum mt76_mcu_cmd cmd)
 	xone_mt76_prep_command_seq(skb, cmd, 0);
 }
 
-void xone_mt76_init(struct xone_mt76 *mt)
+int xone_mt76_init(struct xone_mt76 *mt)
 {
+	mt->control_data = devm_kzalloc(mt->dev, sizeof(*mt->control_data),
+					GFP_KERNEL);
+	if (!mt->control_data)
+		return -ENOMEM;
+
 	mutex_init(&mt->resp_lock);
 	init_waitqueue_head(&mt->resp_wait);
+
+	return 0;
 }
 
 /* called from the IN URB completion for a command response */

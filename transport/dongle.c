@@ -1877,7 +1877,9 @@ static int xone_dongle_probe(struct usb_interface *intf,
 
 	dongle->mt.dev = &intf->dev;
 	dongle->mt.udev = interface_to_usbdev(intf);
-	xone_mt76_init(&dongle->mt);
+	err = xone_mt76_init(&dongle->mt);
+	if (err)
+		return err;
 
 	dongle->vendor = id->idVendor;
 	dongle->product = id->idProduct;

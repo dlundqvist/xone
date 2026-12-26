@@ -1377,18 +1377,21 @@ static int xone_dongle_process_message(struct xone_dongle *dongle,
 	return 0;
 }
 
-static int xone_dongle_process_buffer(struct xone_dongle *dongle,
+static void xone_dongle_process_buffer(struct xone_dongle *dongle,
 				      void *data, int len)
 {
 	struct sk_buff *skb;
 	int err;
 
 	if (!len)
-		return 0;
+		return;
 
 	skb = dev_alloc_skb(len);
-	if (!skb)
-		return -ENOMEM;
+	if (!skb) {
+		dev_err_ratelimited(dongle->mt.dev, "%s: no memory\n",
+				    __func__);
+		return;
+	}
 
 	skb_put_data(skb, data, len);
 
@@ -1401,8 +1404,6 @@ static int xone_dongle_process_buffer(struct xone_dongle *dongle,
 	}
 
 	dev_kfree_skb(skb);
-
-	return err;
 }
 
 /*
@@ -1437,11 +1438,8 @@ static void xone_dongle_complete_in(struct urb *urb)
 		goto resubmit;
 	}
 
-	err = xone_dongle_process_buffer(dongle, urb->transfer_buffer,
-					 urb->actual_length);
-	if (err)
-		dev_err(dongle->mt.dev, "%s: process failed: %d\n",
-			__func__, err);
+	xone_dongle_process_buffer(dongle, urb->transfer_buffer,
+				   urb->actual_length);
 
 resubmit:
 	/*

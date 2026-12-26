@@ -293,7 +293,7 @@ static enum hrtimer_restart gip_headset_send_samples(struct hrtimer *timer)
  * start pcm devices then launch the work that
  * sends START every 500ms until an audio packet is received
  * or audio volume control command is received
- * or time out of 3 seconds (5 start message + 500ms timeout)
+ * or time out of 3.5 seconds (7 start messages, 500ms each)
  */
 static enum hrtimer_restart gip_headset_start_audio(struct hrtimer *timer)
 {
@@ -302,8 +302,8 @@ static enum hrtimer_restart gip_headset_start_audio(struct hrtimer *timer)
 	int err;
 
 	/*
-	 * check if the number of retries are elapsed (5) :
-	 * start audio anyway
+	 * check if the number of retries (GIP_HS_MAX_RETRIES, in addition to
+	 * the first try) has been exceeded : start audio anyway
 	 */
 	bool max_retries_reached =
 		(headset->start_counter > GIP_HS_MAX_RETRIES ? true : false);

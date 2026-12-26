@@ -19,7 +19,7 @@ if [[ $1 == "unload" ]]; then
         MODULES[$i]=${MODULES_TMP[(( $len - $i - 1 ))]}
     done
 
-    [[ $LOADED_MODULES =~ "xpad" ]] && rmmod -f xpad
+    grep -qE '(^|/)xone_wired\.o$' modules.order && [[ $LOADED_MODULES =~ "xpad" ]] && rmmod -f xpad
     [[ $LOADED_MODULES =~ "mt76x2u" ]] && rmmod -f mt76x2u
 fi
 

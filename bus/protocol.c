@@ -697,6 +697,25 @@ bool gip_has_interface(struct gip_client *client, const guid_t *guid)
 }
 EXPORT_SYMBOL_GPL(gip_has_interface);
 
+/*
+ * Called from the authentication work, which can still be running while the
+ * driver is being unbound: gip_bus_remove() clears client->drv under drv_lock
+ * before the auth work is cancelled.
+ */
+static int gip_notify_authenticated(struct gip_client *client)
+{
+	int err = 0;
+
+	down(&client->drv_lock);
+
+	if (client->drv && client->drv->ops.authenticated)
+		err = client->drv->ops.authenticated(client);
+
+	up(&client->drv_lock);
+
+	return err;
+}
+
 int gip_set_encryption_key(struct gip_client *client, u8 *key, int len)
 {
 	struct gip_adapter *adap = client->adapter;
@@ -705,9 +724,7 @@ int gip_set_encryption_key(struct gip_client *client, u8 *key, int len)
 	if (!adap->ops->set_encryption_key) {
 		gip_dbg(client, "%s: no callback, notifying driver.\n",
 				__func__);
-		if (client->drv->ops.authenticated)
-			return client->drv->ops.authenticated(client);
-		return 0;
+		return gip_notify_authenticated(client);
 	}
 
 	err = adap->ops->set_encryption_key(adap, key, len);
@@ -716,8 +733,7 @@ int gip_set_encryption_key(struct gip_client *client, u8 *key, int len)
 		return err;
 	}
 
-	if (client->drv->ops.authenticated)
-		client->drv->ops.authenticated(client);
+	gip_notify_authenticated(client);
 
 	return 0;
 }
@@ -1108,6 +1124,20 @@ static int gip_send_remaining_chunks(struct gip_client *client, u32 offset)
 	return 0;
 }
 
+/*
+ * Packets are handled in atomic context, so the handlers can't wait for
+ * drv_lock. It's held while the driver is being bound or unbound, when most
+ * packets would be ignored anyway as client->drv isn't set, and while the
+ * driver is notified that authentication completed. The packet is lost either
+ * way, but failing it would also drop the rest of the buffer, and the
+ * transport would log the packet as an error. Drop it quietly instead.
+ */
+static int gip_drop_busy_pkt(struct gip_client *client, const char *func)
+{
+	gip_dbg(client, "%s: driver busy, dropping packet\n", func);
+	return 0;
+}
+
 static int gip_handle_pkt_acknowledge(struct gip_client *client,
 				      void *data, u32 len)
 {
@@ -1163,6 +1193,15 @@ static int gip_handle_pkt_announce(struct gip_client *client,
 		hw->product = le16_to_cpu(pkt->product_id);
 		hw->version = (le16_to_cpu(pkt->fw_version.major) << 8) |
 			      le16_to_cpu(pkt->fw_version.minor);
+
+		hw->fw_version[0] = le16_to_cpu(pkt->fw_version.major);
+		hw->fw_version[1] = le16_to_cpu(pkt->fw_version.minor);
+		hw->fw_version[2] = le16_to_cpu(pkt->fw_version.build);
+		hw->fw_version[3] = le16_to_cpu(pkt->fw_version.revision);
+		hw->hw_version[0] = le16_to_cpu(pkt->hw_version.major);
+		hw->hw_version[1] = le16_to_cpu(pkt->hw_version.minor);
+		hw->hw_version[2] = le16_to_cpu(pkt->hw_version.build);
+		hw->hw_version[3] = le16_to_cpu(pkt->hw_version.revision);
 	}
 
 	gip_dbg(client, "%s: address=%pM, vendor=0x%04x, product=0x%04x\n",
@@ -1202,7 +1241,7 @@ static int gip_handle_pkt_status(struct gip_client *client,
 	batt_lvl = FIELD_GET(GIP_BATT_LEVEL, pkt->status);
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.battery)
 		err = client->drv->ops.battery(client, batt_type, batt_lvl);
@@ -1217,9 +1256,10 @@ static int gip_handle_pkt_extended(struct gip_client *client, void *data,
 {
 	struct gip_pkt_serial_number *pkt = data;
 
-	if (len > sizeof(*pkt) || len < GIP_PKT_MIN_SERIAL_LENGTH + 2)
+	if (len < offsetof(struct gip_pkt_serial_number, serial))
 		return -EINVAL;
 
+	/* other extended commands can be shorter than a serial number */
 	if (pkt->command != GIP_EXT_GET_SERIAL_NUMBER) {
 		gip_dbg(client, "%s: extended command not Get Serial Number\n",
 			__func__);
@@ -1229,11 +1269,14 @@ static int gip_handle_pkt_extended(struct gip_client *client, void *data,
 	if (pkt->status != GIP_EXT_STATUS_OK) {
 		gip_dbg(client, "%s: extended command status not OK\n",
 			__func__);
-		return 1;
+		return 0;
 	}
 
+	if (len > sizeof(*pkt) || len < GIP_PKT_MIN_SERIAL_LENGTH + 2)
+		return -EINVAL;
+
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	client->serial.len = len - 2;
 	memcpy(client->serial.data, pkt->serial, client->serial.len);
@@ -1310,7 +1353,7 @@ static int gip_handle_pkt_authenticate(struct gip_client *client,
 	int err = 0;
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.authenticate)
 		err = client->drv->ops.authenticate(client, data, len);
@@ -1333,7 +1376,7 @@ static int gip_handle_pkt_virtual_key(struct gip_client *client,
 		return -EINVAL;
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.guide_button)
 		err = client->drv->ops.guide_button(client, pkt->down);
@@ -1368,7 +1411,7 @@ static int gip_handle_pkt_audio_format_chat(struct gip_client *client,
 		return err;
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.audio_ready)
 		err = client->drv->ops.audio_ready(client);
@@ -1387,11 +1430,15 @@ static int gip_handle_pkt_audio_volume_chat(struct gip_client *client,
 	if (len != sizeof(*pkt))
 		return -EINVAL;
 
+	gip_dbg(client, "%s: mute=0x%02x in=%u out=%u\n", __func__,
+		pkt->mute, pkt->in, pkt->out);
+
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.audio_volume)
-		err = client->drv->ops.audio_volume(client, pkt->in, pkt->out);
+		err = client->drv->ops.audio_volume(client, pkt->in, pkt->out,
+						    pkt->mute == GIP_AUD_VOLUME_MIC_MUTED);
 
 	up(&client->drv_lock);
 
@@ -1430,7 +1477,7 @@ static int gip_handle_pkt_audio_format(struct gip_client *client,
 		return err;
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.audio_ready)
 		err = client->drv->ops.audio_ready(client);
@@ -1449,11 +1496,15 @@ static int gip_handle_pkt_audio_volume(struct gip_client *client,
 	if (len != sizeof(*pkt))
 		return -EINVAL;
 
+	gip_dbg(client, "%s: mute=0x%02x in=%u out=%u\n", __func__,
+		pkt->mute, pkt->in, pkt->out);
+
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.audio_volume)
-		err = client->drv->ops.audio_volume(client, pkt->in, pkt->out);
+		err = client->drv->ops.audio_volume(client, pkt->in, pkt->out,
+						    pkt->mute == GIP_AUD_VOLUME_MIC_MUTED);
 
 	up(&client->drv_lock);
 
@@ -1491,7 +1542,7 @@ static int gip_handle_pkt_hid_report(struct gip_client *client,
 	int err = 0;
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.hid_report)
 		err = client->drv->ops.hid_report(client, data, len);
@@ -1507,7 +1558,7 @@ static int gip_handle_pkt_input(struct gip_client *client,
 	int err = 0;
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.input)
 		err = client->drv->ops.input(client, data, len);
@@ -1528,7 +1579,7 @@ static int gip_handle_pkt_audio_samples(struct gip_client *client,
 		return -EINVAL;
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	out->flow_rate = le16_to_cpu(pkt->flow_rate);
 	if (out->flow_rate != out->buffer_size)
@@ -1549,7 +1600,7 @@ static int gip_handle_pkt_firmware(struct gip_client *client, void *data,
 	int err = 0;
 
 	if (down_trylock(&client->drv_lock))
-		return -EBUSY;
+		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.firmware)
 		err = client->drv->ops.firmware(client, data, len);
@@ -1651,11 +1702,14 @@ static int gip_process_pkt_chunked(struct gip_client *client,
 		return 0;
 	}
 
-	/* empty chunk signals the completion of the transfer */
-	err = gip_dispatch_pkt(client, hdr, buf->data, buf->length);
-
-	kfree(buf);
+	/*
+	 * Empty chunk signals the completion of the transfer. Detach the
+	 * buffer first: handling the packet can remove the client (e.g. a
+	 * disconnect status), and it may be freed before this returns.
+	 */
 	client->chunk_buf_out = NULL;
+	err = gip_dispatch_pkt(client, hdr, buf->data, buf->length);
+	kfree(buf);
 
 	return err;
 }

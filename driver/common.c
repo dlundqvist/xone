@@ -47,10 +47,13 @@ int gip_init_battery(struct gip_battery *batt, struct gip_client *client,
 		     const char *name)
 {
 	struct power_supply_config cfg = {};
+	struct power_supply *supply;
 
+	/*
+	 * Status and capacity are zeroed (unknown) already. Don't set them
+	 * here, gip_report_battery() may have been called before.
+	 */
 	batt->name = name;
-	batt->status = POWER_SUPPLY_STATUS_UNKNOWN;
-	batt->capacity = POWER_SUPPLY_CAPACITY_LEVEL_UNKNOWN;
 
 	batt->desc.name = dev_name(&client->dev);
 	batt->desc.type = POWER_SUPPLY_TYPE_BATTERY;
@@ -60,15 +63,16 @@ int gip_init_battery(struct gip_battery *batt, struct gip_client *client,
 
 	cfg.drv_data = batt;
 
-	batt->supply = devm_power_supply_register(&client->dev, &batt->desc,
-						  &cfg);
-	if (IS_ERR(batt->supply)) {
+	supply = devm_power_supply_register(&client->dev, &batt->desc, &cfg);
+	if (IS_ERR(supply)) {
 		dev_err(&client->dev, "%s: register failed: %ld\n",
-			__func__, PTR_ERR(batt->supply));
-		return PTR_ERR(batt->supply);
+			__func__, PTR_ERR(supply));
+		return PTR_ERR(supply);
 	}
 
-	power_supply_powers(batt->supply, &client->dev);
+	power_supply_powers(supply, &client->dev);
+	/* pairs with gip_report_battery(), which can run at the same time */
+	smp_store_release(&batt->supply, supply);
 
 	return 0;
 }
@@ -78,6 +82,8 @@ void gip_report_battery(struct gip_battery *batt,
 			enum gip_battery_type type,
 			enum gip_battery_level level)
 {
+	struct power_supply *supply;
+
 	if (type == GIP_BATT_TYPE_NONE)
 		batt->status = POWER_SUPPLY_STATUS_NOT_CHARGING;
 	else
@@ -94,8 +100,10 @@ void gip_report_battery(struct gip_battery *batt,
 	else if (level == GIP_BATT_LEVEL_FULL)
 		batt->capacity = POWER_SUPPLY_CAPACITY_LEVEL_FULL;
 
-	if (batt->supply)
-		power_supply_changed(batt->supply);
+	/* pairs with gip_init_battery() */
+	supply = smp_load_acquire(&batt->supply);
+	if (supply)
+		power_supply_changed(supply);
 }
 EXPORT_SYMBOL_GPL(gip_report_battery);
 

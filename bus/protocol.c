@@ -427,10 +427,6 @@ static int gip_send_pkt(struct gip_client *client,
 	 */
 	spin_lock_irqsave(&client->chunk_lock, flags);
 
-	err = gip_send_pkt_simple(client, hdr, data);
-	if (err)
-		goto err_unlock;
-
 	/* allocate output buffer for all chunks */
 	err = gip_init_chunk_buffer(client, hdr, &client->chunk_buf_in, false);
 	if (err)
@@ -438,6 +434,16 @@ static int gip_send_pkt(struct gip_client *client,
 
 	if (data)
 		memcpy(client->chunk_buf_in->data, data, hdr->chunk_offset);
+
+	err = gip_send_pkt_simple(client, hdr, data);
+	if (err) {
+		kfree(client->chunk_buf_in);
+		client->chunk_buf_in = NULL;
+		goto err_unlock;
+	}
+
+	/* the sequence number is set when sending the first chunk */
+	client->chunk_buf_in->header.sequence = hdr->sequence;
 
 err_unlock:
 	spin_unlock_irqrestore(&client->chunk_lock, flags);

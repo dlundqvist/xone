@@ -30,6 +30,7 @@
 #define GIP_HS_PID_CHAT 0x0111
 
 #define GIP_HS_MAX_RETRIES 6
+#define GIP_HS_CONFIG_DELAY msecs_to_jiffies(10)
 #define GIP_HS_POWER_ON_DELAY msecs_to_jiffies(250)
 #define GIP_HS_START_DELAY_MS 500
 
@@ -61,7 +62,7 @@ struct gip_headset {
 
 	bool chat_headset;
 
-	struct work_struct work_config;
+	struct delayed_work work_config;
 	struct delayed_work work_power_on;
 	struct work_struct work_register;
 	bool got_authenticated;
@@ -418,12 +419,25 @@ err_free_card:
 
 static void gip_headset_config(struct work_struct *work)
 {
-	struct gip_headset *headset = container_of(work,
+	struct gip_headset *headset = container_of(to_delayed_work(work),
 						   typeof(*headset),
 						   work_config);
 	struct gip_client *client = headset->client;
 	struct gip_info_element *fmts = client->audio_formats;
 	int err;
+
+	/*
+	 * The headset's answer is dropped until probe has returned and the
+	 * bus has released the lock, and it isn't sent again. Don't wait for
+	 * the lock: gip_headset_remove() holds it while canceling this work.
+	 */
+	if (down_trylock(&client->drv_lock)) {
+		schedule_delayed_work(&headset->work_config,
+				      GIP_HS_CONFIG_DELAY);
+		return;
+	}
+
+	up(&client->drv_lock);
 
 	dev_dbg(&client->dev, "%s: format=0x%02x/0x%02x\n", __func__,
 		fmts->data[0], fmts->data[1]);
@@ -654,7 +668,7 @@ static int gip_headset_probe(struct gip_client *client)
 	headset->chat_headset = client->hardware.vendor == GIP_VID_MICROSOFT &&
 				client->hardware.product == GIP_HS_PID_CHAT;
 
-	INIT_WORK(&headset->work_config, gip_headset_config);
+	INIT_DELAYED_WORK(&headset->work_config, gip_headset_config);
 	INIT_DELAYED_WORK(&headset->work_power_on, gip_headset_power_on);
 	INIT_WORK(&headset->work_register, gip_headset_register);
 
@@ -682,7 +696,7 @@ static int gip_headset_probe(struct gip_client *client)
 	memset(&client->audio_config_out, 0, sizeof(client->audio_config_out));
 
 	/* start audio configuration */
-	schedule_work(&headset->work_config);
+	schedule_delayed_work(&headset->work_config, 0);
 
 	return 0;
 }
@@ -691,7 +705,7 @@ static void gip_headset_remove(struct gip_client *client)
 {
 	struct gip_headset *headset = dev_get_drvdata(&client->dev);
 
-	cancel_work_sync(&headset->work_config);
+	cancel_delayed_work_sync(&headset->work_config);
 	cancel_delayed_work_sync(&headset->work_power_on);
 	/* queues work_register, which starts the audio timer */
 	hrtimer_cancel(&headset->start_audio_timer);

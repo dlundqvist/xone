@@ -2,6 +2,25 @@
 
 set -eu
 
+debug=0
+dongle_only=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --debug)
+            debug=1
+            ;;
+        --dongle-only)
+            dongle_only=1
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            echo "Usage: $0 [--debug] [--dongle-only]" >&2
+            exit 1
+            ;;
+    esac
+done
+
 if [ "$(id -u)" -ne 0 ]; then
     echo 'This script must be run as root!' >&2
     exit 1
@@ -48,17 +67,31 @@ if [ -n "$(cat /proc/version | grep clang)" ]; then
         >> "$source/dkms.conf"
 fi
 
-if [ "${1:-}" == --debug ]; then
+if [ "$dongle_only" -eq 1 ]; then
+    sed -i '1i XONE_WIRED := 0' "$source/Kbuild"
+    wired_idx=$(sed -n 's/^BUILT_MODULE_NAME\[\([0-9]*\)\]="xone_wired"$/\1/p' "$source/dkms.conf")
+    if [ -z "$wired_idx" ]; then
+        echo 'Failed to find xone_wired in dkms.conf!' >&2
+        exit 1
+    fi
+    sed -i "/\\[$wired_idx\\]=/d" "$source/dkms.conf"
+fi
+
+if [ "$debug" -eq 1 ]; then
     echo 'ccflags-y += -DDEBUG' >> "$source/Kbuild"
 fi
 
 if dkms install -m xone -v "$version" --force; then
     # The blacklist should be placed in /usr/local/lib/modprobe.d for kmod 29+
-    install -D -m 644 install/modprobe.conf /etc/modprobe.d/xone-blacklist.conf
+    if [ "$dongle_only" -eq 1 ]; then
+        install -D -m 644 install/modprobe-dongle.conf /etc/modprobe.d/xone-blacklist.conf
+    else
+        install -D -m 644 install/modprobe.conf /etc/modprobe.d/xone-blacklist.conf
 
-    # Avoid conflicts between xpad and xone
-    if lsmod | grep -q '^xpad'; then
-        modprobe -r xpad
+        # Avoid conflicts between xpad and xone
+        if lsmod | grep -q '^xpad'; then
+            modprobe -r xpad
+        fi
     fi
 
     # Avoid conflicts between mt76x2u and xone

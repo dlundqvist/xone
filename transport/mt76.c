@@ -32,6 +32,8 @@
 
 #define XONE_MT_WCID_KEY_LEN 16
 
+#define XONE_MT_MAX_RESP_MISSES 3
+
 /* commands specific to the dongle's firmware */
 enum xone_mt76_ms_command {
 	XONE_MT_SET_MAC_ADDRESS = 0x00,
@@ -73,7 +75,7 @@ static char override_mac[ETH_ALEN] = { 0 };
 module_param_array(override_mac, byte, NULL, 0444);
 MODULE_PARM_DESC(override_mac, "Override MAC address (6 bytes), helps deconflict counterfeit adapters");
 
-static u32 xone_mt76_read_register(struct xone_mt76 *mt, u32 addr)
+static int __xone_mt76_read_register(struct xone_mt76 *mt, u32 addr, u32 *val)
 {
 	u8 req = MT_VEND_MULTI_READ;
 	int ret;
@@ -93,13 +95,24 @@ static u32 xone_mt76_read_register(struct xone_mt76 *mt, u32 addr)
 	if (ret < 0) {
 		dev_err(mt->dev, "%s: control message failed: %d\n",
 			__func__, ret);
-		return 0;
+		return ret;
 	}
 
-	return le32_to_cpu(mt->control_data);
+	*val = le32_to_cpu(mt->control_data);
+	return 0;
 }
 
-static void xone_mt76_write_register(struct xone_mt76 *mt, u32 addr, u32 val)
+static u32 xone_mt76_read_register(struct xone_mt76 *mt, u32 addr)
+{
+	u32 val;
+
+	if (__xone_mt76_read_register(mt, addr, &val))
+		return 0;
+
+	return val;
+}
+
+static int xone_mt76_write_register(struct xone_mt76 *mt, u32 addr, u32 val)
 {
 	u8 req = MT_VEND_MULTI_WRITE;
 	int ret;
@@ -115,12 +128,14 @@ static void xone_mt76_write_register(struct xone_mt76 *mt, u32 addr, u32 val)
 			      USB_DIR_OUT | USB_TYPE_VENDOR, addr >> 16, addr,
 			      &mt->control_data, sizeof(mt->control_data),
 			      XONE_MT_USB_TIMEOUT);
-	if (ret != sizeof(mt->control_data))
+	if (ret == sizeof(mt->control_data))
+		return 0;
+
+	if (ret >= 0)
 		ret = -EREMOTEIO;
 
-	if (ret < 0)
-		dev_err(mt->dev, "%s: control message failed: %d\n",
-			__func__, ret);
+	dev_err(mt->dev, "%s: control message failed: %d\n", __func__, ret);
+	return ret;
 }
 
 static int xone_mt76_load_ivb(struct xone_mt76 *mt)
@@ -204,25 +219,103 @@ static void xone_mt76_prep_message(struct sk_buff *skb, u32 info)
 	memset(skb_put(skb, pad), 0, pad);
 }
 
-void xone_mt76_prep_command(struct sk_buff *skb, enum mt76_mcu_cmd cmd)
+static void xone_mt76_prep_command_seq(struct sk_buff *skb,
+				       enum mt76_mcu_cmd cmd, u8 seq)
 {
 	xone_mt76_prep_message(skb, MT_MCU_MSG_TYPE_CMD |
 			       FIELD_PREP(MT_MCU_MSG_PORT, MT_CPU_TX_PORT) |
-			       FIELD_PREP(MT_MCU_MSG_CMD_TYPE, cmd));
+			       FIELD_PREP(MT_MCU_MSG_CMD_TYPE, cmd) |
+			       FIELD_PREP(MT_MCU_MSG_CMD_SEQ, seq));
 }
 
-static int xone_mt76_send_command(struct xone_mt76 *mt, struct sk_buff *skb,
-				  enum mt76_mcu_cmd cmd)
+void xone_mt76_prep_command(struct sk_buff *skb, enum mt76_mcu_cmd cmd)
 {
+	xone_mt76_prep_command_seq(skb, cmd, 0);
+}
+
+void xone_mt76_init(struct xone_mt76 *mt)
+{
+	mutex_init(&mt->resp_lock);
+	init_waitqueue_head(&mt->resp_wait);
+}
+
+/* called from the IN URB completion for a command response */
+void xone_mt76_handle_response(struct xone_mt76 *mt, u8 seq)
+{
+	WRITE_ONCE(mt->resp_seq, seq);
+	wake_up(&mt->resp_wait);
+}
+
+/*
+ * The MCU queues commands without any flow control: the bulk transfer
+ * completes as soon as the command is buffered, not once it has been run.
+ * Some commands take a while (radio calibration takes about 40 ms), and
+ * when too many commands pile up behind them, the MCU stops responding
+ * until the dongle is power cycled.
+ *
+ * While wait_resp is set, a command is sent with a sequence number, which
+ * makes the MCU send a response once it has run the command, and the next
+ * command is only sent after that. The responses arrive through the IN
+ * URBs, so this only works while they are submitted. Firmware chunks and
+ * client commands (cmd 0) are sent without a sequence number.
+ *
+ * After a warm restart, the response to the first command is sometimes
+ * missing, while the following commands get theirs. Only if several
+ * responses in a row don't come, stop waiting for the rest of the sequence
+ * and carry on as before.
+ */
+static int __xone_mt76_send_command(struct xone_mt76 *mt, struct sk_buff *skb,
+				    enum mt76_mcu_cmd cmd, bool wait)
+{
+	bool locked = false;
+	u8 seq = 0;
 	int err;
 
-	xone_mt76_prep_command(skb, cmd);
+	if (wait && cmd && READ_ONCE(mt->wait_resp)) {
+		mutex_lock(&mt->resp_lock);
+		locked = true;
+	}
+
+	/* another command may have stopped the waiting meanwhile */
+	if (locked && READ_ONCE(mt->wait_resp)) {
+		/* 4-bit sequence number, 0 means no response */
+		seq = mt->last_seq % 15 + 1;
+		mt->last_seq = seq;
+		WRITE_ONCE(mt->resp_seq, 0);
+	}
+
+	xone_mt76_prep_command_seq(skb, cmd, seq);
 
 	err = usb_bulk_msg(mt->udev, usb_sndbulkpipe(mt->udev, XONE_MT_EP_OUT),
 			   skb->data, skb->len, NULL, XONE_MT_USB_TIMEOUT);
 	consume_skb(skb);
 
+	if (seq && !err) {
+		if (wait_event_timeout(mt->resp_wait,
+				       READ_ONCE(mt->resp_seq) == seq,
+				       msecs_to_jiffies(XONE_MT_USB_TIMEOUT))) {
+			mt->resp_misses = 0;
+		} else if (++mt->resp_misses < XONE_MT_MAX_RESP_MISSES) {
+			dev_dbg(mt->dev, "%s: no response to command %d\n",
+				__func__, cmd);
+		} else {
+			dev_info(mt->dev,
+				 "%s: no response to %d commands in a row (last %d), not waiting\n",
+				 __func__, mt->resp_misses, cmd);
+			WRITE_ONCE(mt->wait_resp, false);
+		}
+	}
+
+	if (locked)
+		mutex_unlock(&mt->resp_lock);
+
 	return err;
+}
+
+static int xone_mt76_send_command(struct xone_mt76 *mt, struct sk_buff *skb,
+				  enum mt76_mcu_cmd cmd)
+{
+	return __xone_mt76_send_command(mt, skb, cmd, true);
 }
 
 static int xone_mt76_send_wlan(struct xone_mt76 *mt, struct sk_buff *skb)
@@ -268,7 +361,9 @@ static int xone_mt76_select_function(struct xone_mt76 *mt,
 	put_unaligned_le32(func, skb_put(skb, sizeof(u32)));
 	put_unaligned_le32(val, skb_put(skb, sizeof(u32)));
 
-	return xone_mt76_send_command(mt, skb, MT_CMD_FUN_SET_OP);
+	/* selects where responses go, so don't wait for one (like mt76) */
+	return __xone_mt76_send_command(mt, skb, MT_CMD_FUN_SET_OP,
+					func != MT_Q_SELECT);
 }
 
 static int xone_mt76_load_cr(struct xone_mt76 *mt, enum mt76_mcu_cr_mode mode)
@@ -493,23 +588,120 @@ static int xone_mt76_send_firmware(struct xone_mt76 *mt,
 static int xone_mt76_reset_firmware(struct xone_mt76 *mt)
 {
 	u32 val;
-	int err;
+	int i, err;
 
-	/* apply power-on RF patch */
-	val = xone_mt76_read_register(mt, XONE_MT_RF_PATCH | MT_VEND_TYPE_CFG);
-	xone_mt76_write_register(mt, XONE_MT_RF_PATCH | MT_VEND_TYPE_CFG,
-				 val & ~BIT(19));
-
-	err = xone_mt76_load_ivb(mt);
+	err = usb_control_msg(mt->udev, usb_sndctrlpipe(mt->udev, 0),
+			      MT_VEND_DEV_MODE, USB_DIR_OUT | USB_TYPE_VENDOR,
+			      0x01, 0, NULL, 0, XONE_MT_USB_TIMEOUT);
 	if (err)
 		return err;
 
-	/* wait for reset */
-	if (!xone_mt76_poll(mt, MT_FCE_DMA_ADDR | MT_VEND_TYPE_CFG,
-			    0x80000000, 0x80000000))
-		return -ETIMEDOUT;
+	usleep_range(5000, 10000);
 
-	return 0;
+	/*
+	 * FCE_DMA_ADDR bit 0, which xone_mt76_load_firmware() polls to see
+	 * the firmware start, can stay set for a while after the reset
+	 * request. Don't load the new firmware until it clears. A failed
+	 * read must not count as cleared.
+	 */
+	for (i = 0; i < XONE_MT_POLL_RETRIES; i++) {
+		err = __xone_mt76_read_register(mt, MT_FCE_DMA_ADDR |
+						    MT_VEND_TYPE_CFG, &val);
+		if (err)
+			return err;
+
+		if (!(val & BIT(0)))
+			return 0;
+
+		usleep_range(10000, 20000);
+	}
+
+	return -ETIMEDOUT;
+}
+
+/*
+ * A multiple of the endpoints' max packet size: a larger transfer is just
+ * read out in several parts.
+ */
+#define XONE_MT_DRAIN_LEN 0x1000
+#define XONE_MT_DRAIN_TIMEOUT msecs_to_jiffies(250)
+
+static int xone_mt76_drain_endpoint(struct xone_mt76 *mt, u8 ep, void *buf)
+{
+	unsigned long end = jiffies + XONE_MT_DRAIN_TIMEOUT;
+	int len, err, total = 0;
+
+	/* until nothing has come for 20 ms, but not forever */
+	do {
+		len = 0;
+		err = usb_bulk_msg(mt->udev, usb_rcvbulkpipe(mt->udev, ep), buf,
+				   XONE_MT_DRAIN_LEN, &len, 20);
+		total += len;
+	} while (!err && time_before(jiffies, end));
+
+	return total;
+}
+
+/*
+ * The radio may still be on from the previous session, receiving from its
+ * controllers, and nothing has read the IN endpoints since. Resetting the
+ * MCU in that state can stall the firmware upload, so stop the MAC and read
+ * out what's left before the reset.
+ *
+ * mt76x2u_mac_stop() in mainline waits for the RX page counters to drain
+ * instead, because its RX URBs are still submitted and keep reading the
+ * endpoint. None are submitted yet here, so the endpoints are read directly.
+ */
+static void xone_mt76_quiesce(struct xone_mt76 *mt)
+{
+	void *buf;
+	int len;
+
+	xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
+	msleep(20);
+
+	buf = kmalloc(XONE_MT_DRAIN_LEN, GFP_KERNEL);
+	if (!buf)
+		return;
+
+	len = xone_mt76_drain_endpoint(mt, XONE_MT_EP_IN_WLAN, buf);
+	len += xone_mt76_drain_endpoint(mt, XONE_MT_EP_IN_CMD, buf);
+	kfree(buf);
+
+	if (len)
+		dev_dbg(mt->dev, "%s: read out %d bytes\n", __func__, len);
+}
+
+/*
+ * Wait for about @ms, keeping the USB link busy by sleeping only 10-20 ms
+ * between register reads.
+ *
+ * After the chip has been re-enumerated without losing power (warm reboot,
+ * hub port disable/enable), it can drop off the bus on the first access
+ * after an idle gap of a few hundred milliseconds when USB 2.0 hardware
+ * LPM is enabled. Gaps of 10-20 ms are fine. A plain msleep(500) in
+ * xone_mt76_load_firmware() made the adapter disconnect and probe again,
+ * in a loop.
+ *
+ * The value read and read errors are ignored: the callers only need the
+ * time to pass. The deadline is checked before each read, so only the
+ * last read can overrun it, by up to one USB timeout. Returns -ENODEV if
+ * the device is gone.
+ */
+static int xone_mt76_wait_keepalive(struct xone_mt76 *mt, unsigned int ms)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(ms);
+
+	for (;;) {
+		if (READ_ONCE(mt->udev->state) == USB_STATE_NOTATTACHED)
+			return -ENODEV;
+
+		if (time_after_eq(jiffies, end))
+			return 0;
+
+		xone_mt76_read_register(mt, MT_FCE_DMA_ADDR | MT_VEND_TYPE_CFG);
+		usleep_range(10000, 20000);
+	}
 }
 
 int xone_mt76_load_firmware(struct xone_mt76 *mt, const struct firmware *fw)
@@ -519,17 +711,10 @@ int xone_mt76_load_firmware(struct xone_mt76 *mt, const struct firmware *fw)
 
 	if (xone_mt76_read_register(mt, MT_FCE_DMA_ADDR | MT_VEND_TYPE_CFG)) {
 		dev_dbg(mt->dev, "%s: resetting firmware...\n", __func__);
+		xone_mt76_quiesce(mt);
 		err = xone_mt76_reset_firmware(mt);
 		if (err)
 			return err;
-		/*
-		 * The MCU needs time to complete its startup sequence after the
-		 * firmware reset before it can handle the bulk USB commands sent
-		 * by xone_mt76_init_radio(). Without this delay init_radio
-		 * reliably times out (-ETIMEDOUT) on warm reboot.
-		 */
-		msleep(500);
-		return 0;
 	}
 
 	dev_dbg(mt->dev, "%s: loading firmware...\n", __func__);
@@ -567,9 +752,12 @@ int xone_mt76_load_firmware(struct xone_mt76 *mt, const struct firmware *fw)
 	 * kernel considers gone and fails with -ENODEV.
 	 *
 	 * Wait long enough for the disconnect/reconnect cycle to complete so
-	 * the poll reflects the true post-startup state of the device.
+	 * the poll reflects the true post-startup state of the device. Keep
+	 * the link busy meanwhile: see xone_mt76_wait_keepalive().
 	 */
-	msleep(500);
+	err = xone_mt76_wait_keepalive(mt, 500);
+	if (err)
+		return err;
 
 	if (!xone_mt76_poll(mt, MT_FCE_DMA_ADDR | MT_VEND_TYPE_CFG, 0x01, 0x01))
 		err = -ETIMEDOUT;
@@ -846,13 +1034,18 @@ static int xone_mt76_calibrate_crystal(struct xone_mt76 *mt)
 
 	val = (val & GENMASK(6, 0)) + offset;
 	ctrl = xone_mt76_read_register(mt, MT_XO_CTRL5 | MT_VEND_TYPE_CFG);
-	xone_mt76_write_register(mt, MT_XO_CTRL5 | MT_VEND_TYPE_CFG,
-				 (ctrl & ~MT_XO_CTRL5_C2_VAL) | (val << 8));
-	xone_mt76_write_register(mt, MT_XO_CTRL6 | MT_VEND_TYPE_CFG,
-				 MT_XO_CTRL6_C2_CTRL);
-	xone_mt76_write_register(mt, MT_CMB_CTRL, 0x0091a7ff);
+	err = xone_mt76_write_register(mt, MT_XO_CTRL5 | MT_VEND_TYPE_CFG,
+				       (ctrl & ~MT_XO_CTRL5_C2_VAL) |
+				       (val << 8));
+	if (err)
+		return err;
 
-	return 0;
+	err = xone_mt76_write_register(mt, MT_XO_CTRL6 | MT_VEND_TYPE_CFG,
+				       MT_XO_CTRL6_C2_CTRL);
+	if (err)
+		return err;
+
+	return xone_mt76_write_register(mt, MT_CMB_CTRL, 0x0091a7ff);
 }
 
 static int xone_mt76_calibrate_radio(struct xone_mt76 *mt)
@@ -860,13 +1053,26 @@ static int xone_mt76_calibrate_radio(struct xone_mt76 *mt)
 	int err;
 
 	/* configure automatic gain control (AGC) */
-	xone_mt76_write_register(mt, MT_BBP(AGC, 8), 0x18365efa);
-	xone_mt76_write_register(mt, MT_BBP(AGC, 9), 0x18365efa);
+	err = xone_mt76_write_register(mt, MT_BBP(AGC, 8), 0x18365efa);
+	if (err)
+		return err;
+
+	err = xone_mt76_write_register(mt, MT_BBP(AGC, 9), 0x18365efa);
+	if (err)
+		return err;
 
 	/* reset required for reliable WLAN associations */
-	xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
-	xone_mt76_write_register(mt, MT_RF_BYPASS_0, 0);
-	xone_mt76_write_register(mt, MT_RF_SETTING_0, 0);
+	err = xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
+	if (err)
+		return err;
+
+	err = xone_mt76_write_register(mt, MT_RF_BYPASS_0, 0);
+	if (err)
+		return err;
+
+	err = xone_mt76_write_register(mt, MT_RF_SETTING_0, 0);
+	if (err)
+		return err;
 
 	err = xone_mt76_calibrate(mt, MT_MCU_CAL_TEMP_SENSOR, 0);
 	if (err)
@@ -880,11 +1086,9 @@ static int xone_mt76_calibrate_radio(struct xone_mt76 *mt)
 	if (err)
 		return err;
 
-	xone_mt76_write_register(mt, MT_MAC_SYS_CTRL,
-				 MT_MAC_SYS_CTRL_ENABLE_RX |
-				 MT_MAC_SYS_CTRL_ENABLE_TX);
-
-	return 0;
+	return xone_mt76_write_register(mt, MT_MAC_SYS_CTRL,
+					MT_MAC_SYS_CTRL_ENABLE_RX |
+					MT_MAC_SYS_CTRL_ENABLE_TX);
 }
 
 static void xone_mt76_init_registers(struct xone_mt76 *mt)
@@ -970,7 +1174,73 @@ static u16 xone_mt76_get_chip_id(struct xone_mt76 *mt)
 	return (id[1] << 8) | id[2];
 }
 
-int xone_mt76_init_radio(struct xone_mt76 *mt)
+/* WCID 0 is unused, clients use 1..16 */
+#define XONE_MT_NUM_WCID 17
+
+/*
+ * The WCID attribute/IV/key tables and the shared key tables live in chip
+ * SRAM that is never cleared by the firmware. After a power cycle they hold
+ * random data, so a WCID handed to a new client can already have a pairwise
+ * cipher configured. The hardware then tries to decrypt the controller's
+ * plaintext GIP announce with a garbage key and drops it: the controller
+ * associates, its light goes solid, and nothing else happens. Mainline
+ * mt76x2u clears these tables in mt76x2u_init_hardware(); do the same.
+ */
+static int xone_mt76_clear_range(struct xone_mt76 *mt, u32 start, u32 len)
+{
+	u8 zero[32] = {};
+	u32 n;
+	int err;
+
+	while (len) {
+		n = min_t(u32, len, sizeof(zero));
+		err = xone_mt76_write_burst(mt, start, zero, n);
+		if (err)
+			return err;
+
+		start += n;
+		len -= n;
+	}
+
+	return 0;
+}
+
+static int xone_mt76_clear_keys(struct xone_mt76 *mt)
+{
+	int i, err;
+
+	for (i = 0; i < XONE_MT_NUM_WCID; i++) {
+		err = xone_mt76_clear_range(mt, MT_WCID_ATTR(i), 4);
+		if (err)
+			return err;
+
+		err = xone_mt76_clear_range(mt, MT_WCID_IV(i), 8);
+		if (err)
+			return err;
+
+		err = xone_mt76_clear_range(mt, MT_WCID_KEY(i), 32);
+		if (err)
+			return err;
+	}
+
+	/* shared keys: 8 BSS x 4 key indices x 32 bytes per bank */
+	err = xone_mt76_clear_range(mt, MT_SKEY_BASE_0, 8 * 4 * 32);
+	if (err)
+		return err;
+
+	err = xone_mt76_clear_range(mt, MT_SKEY_BASE_1, 8 * 4 * 32);
+	if (err)
+		return err;
+
+	/* shared key modes: 2 BSS per register, 8 BSS per bank */
+	err = xone_mt76_clear_range(mt, MT_SKEY_MODE_BASE_0, 4 * 4);
+	if (err)
+		return err;
+
+	return xone_mt76_clear_range(mt, MT_SKEY_MODE_BASE_1, 4 * 4);
+}
+
+static int __xone_mt76_init_radio(struct xone_mt76 *mt)
 {
 	int err;
 
@@ -990,6 +1260,10 @@ int xone_mt76_init_radio(struct xone_mt76 *mt)
 		return err;
 
 	xone_mt76_init_registers(mt);
+
+	err = xone_mt76_clear_keys(mt);
+	if (err)
+		return err;
 
 	err = xone_mt76_calibrate_crystal(mt);
 	if (err)
@@ -1042,11 +1316,37 @@ int xone_mt76_init_radio(struct xone_mt76 *mt)
 	return xone_mt76_set_pairing(mt, false);
 }
 
-int xone_mt76_suspend_radio(struct xone_mt76 *mt)
+int xone_mt76_init_radio(struct xone_mt76 *mt)
 {
 	int err;
 
-	xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
+	/*
+	 * Initialization sends over a hundred commands in a row, including
+	 * the calibrations, so wait for each one to be run (see
+	 * xone_mt76_send_command()).
+	 */
+	mutex_lock(&mt->resp_lock);
+	mt->resp_misses = 0;
+	WRITE_ONCE(mt->wait_resp, true);
+	mutex_unlock(&mt->resp_lock);
+	err = __xone_mt76_init_radio(mt);
+	WRITE_ONCE(mt->wait_resp, false);
+
+	return err;
+}
+
+int xone_mt76_suspend_radio(struct xone_mt76 *mt, bool system)
+{
+	int err, mac_err;
+
+	/*
+	 * An autosuspend is undone if this fails. Errors don't stop a system
+	 * suspend, and waking up needs the rest, so go on in that case and
+	 * return an error at the end.
+	 */
+	mac_err = xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
+	if (mac_err && !system)
+		return mac_err;
 
 	/* enable wake-on-wireless */
 	err = xone_mt76_set_wow_enable(mt, true);
@@ -1057,12 +1357,20 @@ int xone_mt76_suspend_radio(struct xone_mt76 *mt)
 	if (err)
 		return err;
 
+	//GK: Why that power mode was never used??? It seems to be the perfect fit for WOW
+	err = xone_mt76_set_power_mode(mt, MT_RADIO_OFF_AUTO_WAKEUP);
+	if (err)
+		return err;
+
+	if (mac_err)
+		return mac_err;
+
 	dev_dbg(mt->dev, "%s: suspended\n", __func__);
 
 	return 0;
 }
 
-int xone_mt76_resume_radio(struct xone_mt76 *mt)
+int xone_mt76_resume_radio(struct xone_mt76 *mt, bool recalibrate)
 {
 	int err;
 
@@ -1075,17 +1383,49 @@ int xone_mt76_resume_radio(struct xone_mt76 *mt)
 	if (err)
 		return err;
 
+	/*
+	 * The RF front end does not survive a system suspend: the MCU leaves
+	 * MT_RADIO_ON and the RXDCOC/RC/temperature calibrations applied by
+	 * init_radio() are lost. The MAC layer does survive, so the dongle
+	 * still beacons and a controller still associates - but an
+	 * uncalibrated RF path cannot sustain the link, so it collapses a few
+	 * seconds later and the controller reassociates every ~10s forever.
+	 *
+	 * Restore the radio power mode and redo the calibration, mirroring
+	 * init_radio(). calibrate_radio() leaves MT_MAC_SYS_CTRL with RX and
+	 * TX enabled; it is re-applied below after the channel switch.
+	 *
+	 * Resuming from an autosuspend works without this and without the delay
+	 * after the channel switch. They would only make controllers and the
+	 * pairing button wait.
+	 */
+	if (recalibrate) {
+		err = xone_mt76_set_power_mode(mt, MT_RADIO_ON);
+		if (err)
+			return err;
+
+		err = xone_mt76_calibrate_radio(mt);
+		if (err)
+			return err;
+	}
+
 	err = xone_mt76_switch_channel(mt, mt->channel);
 	if (err)
 		return err;
+
+	/* like init_radio(), see above for autosuspend */
+	if (recalibrate)
+		msleep(1000);
 
 	err = xone_mt76_set_pairing(mt, false);
 	if (err)
 		return err;
 
-	xone_mt76_write_register(mt, MT_MAC_SYS_CTRL,
-				 MT_MAC_SYS_CTRL_ENABLE_RX |
-				 MT_MAC_SYS_CTRL_ENABLE_TX);
+	err = xone_mt76_write_register(mt, MT_MAC_SYS_CTRL,
+				       MT_MAC_SYS_CTRL_ENABLE_RX |
+				       MT_MAC_SYS_CTRL_ENABLE_TX);
+	if (err)
+		return err;
 
 	dev_dbg(mt->dev, "%s: resumed\n", __func__);
 
@@ -1149,10 +1489,10 @@ int xone_mt76_set_pairing(struct xone_mt76 *mt, bool enable)
 {
 	int err;
 
-	if (enable)
-		xone_mt76_write_register(mt, MT_RX_FILTR_CFG, 0x014f13);
-	else
-		xone_mt76_write_register(mt, MT_RX_FILTR_CFG, 0x017f17);
+	err = xone_mt76_write_register(mt, MT_RX_FILTR_CFG,
+				       enable ? 0x014f13 : 0x017f17);
+	if (err)
+		return err;
 
 	err = xone_mt76_write_beacon(mt, enable);
 	if (err)
@@ -1162,14 +1502,12 @@ int xone_mt76_set_pairing(struct xone_mt76 *mt, bool enable)
 	/* enable target beacon transmission time (TBTT) timer */
 	/* set TSF timer to AP mode */
 	/* activate beacon transmission */
-	xone_mt76_write_register(mt, MT_BEACON_TIME_CFG,
-				 MT_BEACON_TIME_CFG_BEACON_TX |
-				 MT_BEACON_TIME_CFG_TBTT_EN |
-				 MT_BEACON_TIME_CFG_SYNC_MODE |
-				 MT_BEACON_TIME_CFG_TIMER_EN |
-				 FIELD_PREP(MT_BEACON_TIME_CFG_INTVAL, 0x0640));
-
-	return 0;
+	return xone_mt76_write_register(
+		mt, MT_BEACON_TIME_CFG,
+		MT_BEACON_TIME_CFG_BEACON_TX | MT_BEACON_TIME_CFG_TBTT_EN |
+			MT_BEACON_TIME_CFG_SYNC_MODE |
+			MT_BEACON_TIME_CFG_TIMER_EN |
+			FIELD_PREP(MT_BEACON_TIME_CFG_INTVAL, 0x0640));
 }
 
 int xone_mt76_pair_client(struct xone_mt76 *mt, u8 *addr)

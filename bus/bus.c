@@ -48,7 +48,36 @@ static void gip_client_release(struct device *dev)
 	kfree(client);
 }
 
+static ssize_t firmware_version_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	u16 *ver = to_gip_client(dev)->hardware.fw_version;
+
+	return sysfs_emit(buf, "%u.%u.%u.%u\n",
+			  ver[0], ver[1], ver[2], ver[3]);
+}
+
+static ssize_t hardware_version_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	u16 *ver = to_gip_client(dev)->hardware.hw_version;
+
+	return sysfs_emit(buf, "%u.%u.%u.%u\n",
+			  ver[0], ver[1], ver[2], ver[3]);
+}
+
+static DEVICE_ATTR_RO(firmware_version);
+static DEVICE_ATTR_RO(hardware_version);
+
+static struct attribute *gip_client_attrs[] = {
+	&dev_attr_firmware_version.attr,
+	&dev_attr_hardware_version.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(gip_client);
+
 static struct device_type gip_client_type = {
+	.groups = gip_client_groups,
 	.uevent = gip_client_uevent,
 	.release = gip_client_release,
 };
@@ -184,6 +213,22 @@ int gip_power_off_adapter(struct gip_adapter *adap)
 }
 EXPORT_SYMBOL_GPL(gip_power_off_adapter);
 
+/*
+ * A client is allocated when its first packet arrives, but only registered
+ * as a device once it has identified itself. Free one that never got that
+ * far; device_unregister() takes care of the others.
+ */
+static void gip_free_unregistered_client(struct gip_client *client)
+{
+	/* device_register() was called and failed: only put_device() frees it */
+	if (client->dev.type) {
+		put_device(&client->dev);
+		return;
+	}
+
+	gip_client_release(&client->dev);
+}
+
 void gip_destroy_adapter(struct gip_adapter *adap)
 {
 	struct gip_client *client;
@@ -194,10 +239,13 @@ void gip_destroy_adapter(struct gip_adapter *adap)
 
 	for (i = GIP_MAX_CLIENTS - 1; i >= 0; i--) {
 		client = adap->clients[i];
-		if (!client || !device_is_registered(&client->dev))
+		if (!client)
 			continue;
 
-		device_unregister(&client->dev);
+		if (device_is_registered(&client->dev))
+			device_unregister(&client->dev);
+		else
+			gip_free_unregistered_client(client);
 	}
 
 	ida_free(&gip_adapter_ida, adap->id);
@@ -245,8 +293,10 @@ static void gip_unregister_client(struct work_struct *work)
 	struct gip_client *client = container_of(work, typeof(*client),
 						 work_unregister);
 
-	if (!device_is_registered(&client->dev))
+	if (!device_is_registered(&client->dev)) {
+		gip_free_unregistered_client(client);
 		return;
+	}
 
 	dev_dbg(&client->dev, "%s: unregistered\n", __func__);
 	device_unregister(&client->dev);
@@ -308,6 +358,7 @@ void gip_free_client_info(struct gip_client *client)
 	kfree(client->hid_descriptor);
 
 	client->client_commands = NULL;
+	client->firmware_versions = NULL;
 	client->audio_formats = NULL;
 	client->capabilities_out = NULL;
 	client->capabilities_in = NULL;

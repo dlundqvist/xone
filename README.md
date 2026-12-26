@@ -11,7 +11,14 @@
 `xpad`, aiming to be compatible with Microsoft's *Game Input Protocol* (GIP).
 
 > [!NOTE]
-> The original project is in maintance mode, please refer to this one for updates and issues.
+> As of December 2026, [gabrielaguiar96](https://github.com/gabrielaguiar96) helps maintain this project. [dlundqvist](https://github.com/dlundqvist) remains the owner.
+>
+> Changes common to all adapters are tested on a second-generation Xbox Wireless Adapter (`045e:02fe`).
+> Changes specific to other hardware, such as the first-generation adapter (`045e:02e6`), third-party controllers or headsets, are merged only after someone with that hardware has tested them.
+> Test reports are welcome!
+
+> [!NOTE]
+> The original project is in maintenance mode, please refer to this one for updates and issues.
 > 
 > Huge thanks to medusalix for all the work and creating this driver!
 
@@ -21,8 +28,10 @@
 - [x] Wireless devices (with Xbox Wireless Dongle)
 - [ ] Bluetooth devices (check out [`xpadneo`](https://github.com/atar-axis/xpadneo))
 
-Installing `xone` will disable the `xpad` kernel driver. If you are still using Xbox or Xbox 360 peripherals,
-you will have to install [`xpad-noone`](https://github.com/forkymcforkface/xpad-noone) as a replacement for `xpad`.
+Installing `xone` will disable the `xpad` kernel driver. If you only use the Xbox Wireless Dongle, you can install in
+dongle-only mode (`sudo make install-dongle`) to keep the in-tree `xpad` driver enabled for
+wired controllers. Otherwise, if you use Xbox or Xbox 360 peripherals alongside wired Xbox One controllers, install
+[`xpad-noone`](https://github.com/forkymcforkface/xpad-noone) as a replacement for `xpad`.
 
 ## Important notes
 
@@ -34,6 +43,7 @@ Always update your Xbox devices to the latest firmware version!
 ## Features
 
 - [x] Input and force feedback (rumble)
+- [x] Rumble can be turned off globally (`disable_rumble`)
 - [x] Battery reporting (`UPower` integration)
 - [x] LED control (using `/sys/class/leds`)
 - [x] Audio capture/playback (through `ALSA`)
@@ -129,7 +139,7 @@ cd xone
 sudo make install
 ```
 
-**NOTE:** You can use the `install-debug` target instead to enable debug logging.
+**NOTE:** You can use the `install-debug` target to enable debug logging, or `install-dongle` (`./install.sh --dongle-only`) to skip `xone_wired` and leave the in-tree `xpad` driver enabled.
 
 4. Download the firmware for the wireless dongle (optional, makefile automatically installs firmware):
 
@@ -153,6 +163,8 @@ git pull
 sudo make install
 ```
 
+If you installed in dongle-only mode, run `sudo make install-dongle` instead of `sudo make install`.
+
 Reboot is highly suggested
 
 ### Steam Deck/SteamOS
@@ -168,24 +180,29 @@ sudo sh -c "$(curl -fsSL https://raw.githubusercontent.com/dlundqvist/xone/maste
 ```
 #### Uninstall:
 ```bash
+sudo steamos-readonly disable
 sudo pacman -Rcns xone-dkms
+sudo steamos-readonly enable
 ```
-Optionally, lock your deck and  remove password
+If you intentionally keep your system writable, skip both `steamos-readonly` commands.
+
+Optionally, remove the password
 ```bash
-steamos-readonly enable
 # enter current one and leave the new password blank
 passwd deck
 ```
 
 ### Using Xbox 360 controllers with xone
 
-`xone` doesn't support Xbox 360 controllers at all. On top of that, `xone` needs to disable `xpad` driver to work
-properly, which would normally support Xbox 360 controllers. This is due to `xpad` also trying to handle Xbox One
-controllers, which `xone` aims to support.
+`xone` doesn't support Xbox 360 controllers at all. When `xone_wired` is installed, `xone` disables `xpad` because
+`xpad` also handles wired Xbox One controllers.
 
-To fix that, there is a fork of [xpad](https://github.com/paroj/xpad) driver, called [xpad-noone](https://github.com/forkymcforkface/xpad-noone) that
-has disabled support for Xbox One controllers, so it can coexist with `xone` driver. If you're using Xbox 360
-controllers, it is recommended to use it to replace the standard `xpad` driver.
+If you only use the Xbox Wireless Dongle, install with `sudo make install-dongle` (`./install.sh --dongle-only`, or
+build with `XONE_WIRED=0` and use `install/modprobe-dongle.conf`). That omits `xone_wired` and leaves the in-tree
+`xpad` driver enabled for both Xbox 360 and wired Xbox One controllers.
+
+If you also want `xone_wired` for wired Xbox One controllers alongside Xbox 360 controllers, use
+[xpad-noone](https://github.com/forkymcforkface/xpad-noone) as a replacement for `xpad`.
 
 ## Wireless pairing
 
@@ -242,6 +259,44 @@ sudo tee /sys/bus/usb/drivers/xone-dongle/*/poweroff <<< 1
 
 # power off all connected clients
 sudo tee /sys/bus/usb/drivers/xone-dongle/*/poweroff <<< -1
+```
+
+### Disable rumble/vibration ###
+
+You can globally disable rumble/vibration with module parameter `disable_rumble` `0|1`. Default is `0`.
+
+Add line `options xone_gip_gamepad disable_rumble=1` to your modprobe.d folder configuration files.
+
+or
+
+Add `xone_gip_gamepad.disable_rumble=1` to your GRUB command-line parameter.
+
+Reload the module or reboot if you changed the GRUB parameter.
+
+```
+# You can check if the feature is on/off
+cat /sys/module/xone_gip_gamepad/parameters/disable_rumble
+```
+
+### Power off idle gamepads ###
+
+You can make gamepads power off after a number of minutes without input with module parameter `idle_timeout`. Default is `0` (never).
+Pressing a button or moving a trigger or stick counts as input; small stick drift does not.
+
+Add line `options xone_gip_gamepad idle_timeout=10` to your modprobe.d folder configuration files.
+
+or
+
+Add `xone_gip_gamepad.idle_timeout=10` to your GRUB command-line parameter.
+
+The value can also be changed at runtime and applies to the next input:
+
+```
+# check the current value
+cat /sys/module/xone_gip_gamepad/parameters/idle_timeout
+
+# change it until the next reboot
+sudo tee /sys/module/xone_gip_gamepad/parameters/idle_timeout <<< 10
 ```
 
 ## Troubleshooting

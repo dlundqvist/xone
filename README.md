@@ -116,7 +116,7 @@ make clean
 
 ### Prerequisites
 
-- Linux (kernel 5.13+ and headers)
+- Linux (kernel 6.5+ and headers)
 - DKMS
 - curl (for firmware download)
 - bsdtar (for firmware extraction)

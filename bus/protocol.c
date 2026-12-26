@@ -1220,11 +1220,20 @@ static int gip_handle_pkt_acknowledge(struct gip_client *client,
 	return err;
 }
 
+/*
+ * Some devices (e.g. LucidSound LS35X) announce themselves twice within a few
+ * milliseconds. Asking for identification again makes them restart that
+ * transfer and derails the rest of the handshake. A later announcement can
+ * mean that the first request got lost, so don't ignore that.
+ */
+#define GIP_ANNOUNCE_REPEAT msecs_to_jiffies(100)
+
 static int gip_handle_pkt_announce(struct gip_client *client,
 				   void *data, u32 len)
 {
 	struct gip_pkt_announce *pkt = data;
 	struct gip_hardware *hw = &client->hardware;
+	int err;
 
 	if (len != sizeof(*pkt))
 		return -EINVAL;
@@ -1258,7 +1267,19 @@ static int gip_handle_pkt_announce(struct gip_client *client,
 		le16_to_cpu(pkt->hw_version.build),
 		le16_to_cpu(pkt->hw_version.revision));
 
-	return gip_request_identification(client);
+	if (client->identify_requested &&
+	    time_before64(get_jiffies_64(), client->identify_requested +
+					    GIP_ANNOUNCE_REPEAT)) {
+		gip_dbg(client, "%s: ignoring repeated announcement\n",
+			__func__);
+		return 0;
+	}
+
+	err = gip_request_identification(client);
+	if (!err)
+		client->identify_requested = get_jiffies_64();
+
+	return err;
 }
 
 static int gip_handle_pkt_status(struct gip_client *client,

@@ -85,6 +85,8 @@ struct gip_client {
 	bool chunk_ack_pending;
 	u8 chunk_ack_retries;
 	struct gip_hardware hardware;
+	/* when it was last asked to identify itself, 0 = never */
+	u64 identify_requested;
 
 	struct gip_info_element *client_commands;
 	struct gip_info_element *firmware_versions;

@@ -612,6 +612,25 @@ static int gip_gamepad_op_input(struct gip_client *client, void *data, u32 len)
 	return 0;
 }
 
+static void gip_gamepad_remove(struct gip_client *client)
+{
+	struct gip_gamepad *gamepad = dev_get_drvdata(&client->dev);
+	unsigned long flags;
+
+	cancel_delayed_work_sync(&gamepad->idle.work);
+
+	/* unregistering the input device later stops effects still playing */
+	spin_lock_irqsave(&gamepad->rumble.lock, flags);
+	gamepad->rumble.stopped = true;
+	spin_unlock_irqrestore(&gamepad->rumble.lock, flags);
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,15,0)
+	del_timer_sync(&gamepad->rumble.timer);
+#else
+	timer_delete_sync(&gamepad->rumble.timer);
+#endif
+}
+
 static int gip_gamepad_probe(struct gip_client *client)
 {
 	struct gip_gamepad *gamepad;
@@ -649,10 +668,6 @@ static int gip_gamepad_probe(struct gip_client *client)
 	if (err)
 		return err;
 
-	err = gip_auth_start_handshake(&gamepad->auth, client);
-	if (err)
-		return err;
-
 	err = gip_init_input(&gamepad->input, client, GIP_GP_NAME);
 	if (err)
 		return err;
@@ -664,26 +679,17 @@ static int gip_gamepad_probe(struct gip_client *client)
 	dev_set_drvdata(&client->dev, gamepad);
 	gip_gamepad_idle_touch(gamepad);
 
+	/*
+	 * Last, because the answer is dropped until probe has returned. The
+	 * gamepad doesn't send it again, and disconnects a few seconds later.
+	 */
+	err = gip_auth_start_handshake(&gamepad->auth, client);
+	if (err) {
+		gip_gamepad_remove(client);
+		return err;
+	}
+
 	return 0;
-}
-
-static void gip_gamepad_remove(struct gip_client *client)
-{
-	struct gip_gamepad *gamepad = dev_get_drvdata(&client->dev);
-	unsigned long flags;
-
-	cancel_delayed_work_sync(&gamepad->idle.work);
-
-	/* unregistering the input device later stops effects still playing */
-	spin_lock_irqsave(&gamepad->rumble.lock, flags);
-	gamepad->rumble.stopped = true;
-	spin_unlock_irqrestore(&gamepad->rumble.lock, flags);
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,15,0)
-	del_timer_sync(&gamepad->rumble.timer);
-#else
-	timer_delete_sync(&gamepad->rumble.timer);
-#endif
 }
 
 static struct gip_driver gip_gamepad_driver = {

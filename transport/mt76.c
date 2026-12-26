@@ -1489,7 +1489,7 @@ int xone_mt76_resume_radio(struct xone_mt76 *mt, bool recalibrate)
 	return 0;
 }
 
-static int xone_mt76_write_beacon(struct xone_mt76 *mt, bool pair)
+int xone_mt76_write_beacon(struct xone_mt76 *mt, bool pair)
 {
 	struct sk_buff *skb;
 	struct mt76_txwi txwi = {};

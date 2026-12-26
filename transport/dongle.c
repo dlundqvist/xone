@@ -466,6 +466,12 @@ static void xone_dongle_pairing_scan(struct work_struct *work)
 		dev_dbg(dongle->mt.dev,
 			"%s: channel switch %u -> %u\n",
 			__func__, prev_chan, next_chan);
+
+		/* the beacon contains the channel */
+		err = xone_mt76_write_beacon(&dongle->mt, true);
+		if (err)
+			dev_err(dongle->mt.dev, "%s: write beacon failed: %d\n",
+				__func__, err);
 	}
 
 	dongle->pairing_scan_idx = next_idx;

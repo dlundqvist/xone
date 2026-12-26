@@ -691,17 +691,20 @@ static int xone_mt76_drain_endpoint(struct xone_mt76 *mt, u8 ep, void *buf)
  * instead, because its RX URBs are still submitted and keep reading the
  * endpoint. None are submitted yet here, so the endpoints are read directly.
  */
-static void xone_mt76_quiesce(struct xone_mt76 *mt)
+static int xone_mt76_quiesce(struct xone_mt76 *mt)
 {
 	void *buf;
-	int len;
+	int len, err;
 
-	xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
+	err = xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
+	if (err)
+		return err;
+
 	msleep(20);
 
 	buf = kmalloc(XONE_MT_DRAIN_LEN, GFP_KERNEL);
 	if (!buf)
-		return;
+		return -ENOMEM;
 
 	len = xone_mt76_drain_endpoint(mt, XONE_MT_EP_IN_WLAN, buf);
 	len += xone_mt76_drain_endpoint(mt, XONE_MT_EP_IN_CMD, buf);
@@ -709,6 +712,8 @@ static void xone_mt76_quiesce(struct xone_mt76 *mt)
 
 	if (len)
 		dev_dbg(mt->dev, "%s: read out %d bytes\n", __func__, len);
+
+	return 0;
 }
 
 /*
@@ -757,7 +762,10 @@ int xone_mt76_load_firmware(struct xone_mt76 *mt, const struct firmware *fw)
 
 	if (val) {
 		dev_dbg(mt->dev, "%s: resetting firmware...\n", __func__);
-		xone_mt76_quiesce(mt);
+		err = xone_mt76_quiesce(mt);
+		if (err)
+			return err;
+
 		err = xone_mt76_reset_firmware(mt);
 		if (err)
 			return err;
@@ -775,14 +783,11 @@ int xone_mt76_load_firmware(struct xone_mt76 *mt, const struct firmware *fw)
 		return err;
 
 	/*
-	 * The warm-boot path (reset_firmware) applies an RF patch before
-	 * triggering MCU execution via load_ivb. Without this patch the RF
-	 * subsystem does not initialise correctly and the chip is silent —
-	 * it accepts all subsequent MCU commands (init_radio appears to
-	 * succeed) but never transmits beacons, so controllers cannot
-	 * discover the dongle. Apply the same patch here before load_ivb
-	 * so cold-boot firmware startup leaves the RF in the same state as
-	 * a warm reset.
+	 * Apply an RF patch before starting the MCU via load_ivb. Without
+	 * it the RF subsystem does not initialise correctly and the chip is
+	 * silent: it accepts all subsequent MCU commands (init_radio appears
+	 * to succeed) but never transmits beacons, so controllers cannot
+	 * discover the dongle.
 	 */
 	err = xone_mt76_read_register(mt, XONE_MT_RF_PATCH | MT_VEND_TYPE_CFG,
 				      &val);

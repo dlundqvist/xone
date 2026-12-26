@@ -674,6 +674,10 @@ static int gip_headset_probe(struct gip_client *client)
 
 	dev_set_drvdata(&client->dev, headset);
 
+	/* a new format is rejected while one from an earlier probe is set */
+	memset(&client->audio_config_in, 0, sizeof(client->audio_config_in));
+	memset(&client->audio_config_out, 0, sizeof(client->audio_config_out));
+
 	/* start audio configuration */
 	schedule_work(&headset->work_config);
 

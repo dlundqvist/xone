@@ -163,7 +163,7 @@ struct gip_adapter *gip_create_adapter(struct device *parent,
 	adap->id = ida_alloc(&gip_adapter_ida, GFP_KERNEL);
 	if (adap->id < 0) {
 		err = adap->id;
-		goto err_put_device;
+		goto err_free_adapter;
 	}
 
 	adap->clients_wq = alloc_ordered_workqueue("gip%d", 0, adap->id);
@@ -181,21 +181,23 @@ struct gip_adapter *gip_create_adapter(struct device *parent,
 	spin_lock_init(&adap->send_lock);
 
 	err = device_register(&adap->dev);
-	if (err)
-		goto err_destroy_queue;
+	if (err) {
+		destroy_workqueue(adap->clients_wq);
+		ida_free(&gip_adapter_ida, adap->id);
+		/* frees the adapter */
+		put_device(&adap->dev);
+		return ERR_PTR(err);
+	}
 
 	dev_dbg(&adap->dev, "%s: registered\n", __func__);
 
 	return adap;
 
-err_destroy_queue:
-	destroy_workqueue(adap->clients_wq);
-
 err_remove_ida:
 	ida_free(&gip_adapter_ida, adap->id);
 
-err_put_device:
-	put_device(&adap->dev);
+err_free_adapter:
+	kfree(adap);
 
 	return ERR_PTR(err);
 }
@@ -277,7 +279,6 @@ static void gip_register_client(struct work_struct *work)
 	client->dev.parent = &client->adapter->dev;
 	client->dev.type = &gip_client_type;
 	client->dev.bus = &gip_bus_type;
-	sema_init(&client->drv_lock, 1);
 	dev_set_name(&client->dev, "gip%d.%u", client->adapter->id, client->id);
 
 	err = device_register(&client->dev);
@@ -317,6 +318,7 @@ struct gip_client *gip_get_client(struct gip_adapter *adap, u8 id)
 	client->id = id;
 	client->adapter = adap;
 	sema_init(&client->drv_lock, 1);
+	spin_lock_init(&client->chunk_lock);
 	INIT_WORK(&client->work_register, gip_register_client);
 	INIT_WORK(&client->work_unregister, gip_unregister_client);
 

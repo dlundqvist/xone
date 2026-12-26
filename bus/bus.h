@@ -71,6 +71,8 @@ struct gip_client {
 	struct work_struct work_unregister;
 
 	struct gip_chunk_buffer *chunk_buf_out;
+	/* protects chunk_buf_in, taken before the adapter's send_lock */
+	spinlock_t chunk_lock;
 	struct gip_chunk_buffer *chunk_buf_in;
 	struct gip_hardware hardware;
 

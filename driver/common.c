@@ -111,6 +111,7 @@ static void gip_led_brightness_set(struct led_classdev *dev,
 				   enum led_brightness brightness)
 {
 	struct gip_led *led = container_of(dev, typeof(*led), dev);
+	unsigned long flags;
 	int err;
 
 	if (dev->flags & LED_UNREGISTERING)
@@ -118,7 +119,9 @@ static void gip_led_brightness_set(struct led_classdev *dev,
 
 	dev_dbg(&led->client->dev, "%s: brightness=%d\n", __func__, brightness);
 
+	spin_lock_irqsave(&led->lock, flags);
 	err = gip_set_led_mode(led->client, led->mode, brightness);
+	spin_unlock_irqrestore(&led->lock, flags);
 	if (err)
 		dev_err(&led->client->dev, "%s: set LED mode failed: %d\n",
 			__func__, err);
@@ -130,7 +133,7 @@ static ssize_t gip_led_mode_show(struct device *dev,
 	struct led_classdev *cdev = dev_get_drvdata(dev);
 	struct gip_led *led = container_of(cdev, typeof(*led), dev);
 
-	return sysfs_emit(buf, "%u\n", led->mode);
+	return sysfs_emit(buf, "%u\n", READ_ONCE(led->mode));
 }
 
 static ssize_t gip_led_mode_store(struct device *dev,
@@ -139,6 +142,7 @@ static ssize_t gip_led_mode_store(struct device *dev,
 {
 	struct led_classdev *cdev = dev_get_drvdata(dev);
 	struct gip_led *led = container_of(cdev, typeof(*led), dev);
+	unsigned long flags;
 	u8 mode;
 	int err;
 
@@ -147,9 +151,13 @@ static ssize_t gip_led_mode_store(struct device *dev,
 		return err;
 
 	dev_dbg(&led->client->dev, "%s: mode=%u\n", __func__, mode);
-	led->mode = mode;
 
+	spin_lock_irqsave(&led->lock, flags);
 	err = gip_set_led_mode(led->client, mode, cdev->brightness);
+	if (!err)
+		WRITE_ONCE(led->mode, mode);
+	spin_unlock_irqrestore(&led->lock, flags);
+
 	if (err) {
 		dev_err(&led->client->dev, "%s: set LED mode failed: %d\n",
 			__func__, err);
@@ -193,6 +201,7 @@ int gip_init_led(struct gip_led *led, struct gip_client *client)
 
 	led->client = client;
 	led->mode = GIP_LED_ON;
+	spin_lock_init(&led->lock);
 
 	err = devm_led_classdev_register(&client->dev, &led->dev);
 	if (err)

@@ -369,13 +369,14 @@ static int xone_wired_disable_audio(struct gip_adapter *adap)
 	if (!port->dev)
 		return -ENOTSUPP;
 
-	intf = to_usb_interface(port->dev);
-	if (!intf->cur_altsetting->desc.bAlternateSetting)
-		return -EALREADY;
-
 	usb_kill_urb(port->urb_in);
 	usb_kill_anchored_urbs(&port->urbs_out_busy);
 	xone_wired_free_urbs(port);
+
+	/* the USB core does this if the interface has been unbound already */
+	intf = to_usb_interface(port->dev);
+	if (!intf->cur_altsetting->desc.bAlternateSetting)
+		return -EALREADY;
 
 	return usb_set_interface(wired->udev, XONE_WIRED_INTF_AUDIO, 0);
 }

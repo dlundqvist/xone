@@ -19,7 +19,7 @@
 #include "mt76.h"
 #include "../bus/bus.h"
 
-ushort fw_override_pid = 0;
+static ushort fw_override_pid;
 MODULE_PARM_DESC(fw_override, "Use firmware for the provided product ID instead of the one detected automatically");
 module_param_named(fw_override, fw_override_pid, ushort, 0600);
 
@@ -466,6 +466,12 @@ static void xone_dongle_pairing_scan(struct work_struct *work)
 		dev_dbg(dongle->mt.dev,
 			"%s: channel switch %u -> %u\n",
 			__func__, prev_chan, next_chan);
+
+		/* the beacon contains the channel */
+		err = xone_mt76_write_beacon(&dongle->mt, true);
+		if (err)
+			dev_err(dongle->mt.dev, "%s: write beacon failed: %d\n",
+				__func__, err);
 	}
 
 	dongle->pairing_scan_idx = next_idx;
@@ -512,22 +518,18 @@ static ssize_t active_clients_show(struct device *dev,
 	struct usb_interface *intf = to_usb_interface(dev);
 	struct xone_dongle *dongle = usb_get_intfdata(intf);
 	int half = XONE_DONGLE_MAX_CLIENTS / 2;
-	char local_buf[150] = {};
-	char temp_buf[10] = {};
+	int i, len;
 
-	sprintf(local_buf, "Active clients: %u\n", atomic_read(&dongle->client_count));
-	for (int i = 0; i < half; ++i) {
-		bool active1 = dongle->clients[i] != NULL;
-		bool active2 = dongle->clients[i + half] != NULL;
+	len = sysfs_emit(buf, "Active clients: %u\n",
+			 atomic_read(&dongle->client_count));
 
-		sprintf(temp_buf, "[%.2d]%s\t", i, active1 ? "*" : "");
-		strcat(local_buf, temp_buf);
+	for (i = 0; i < half; i++)
+		len += sysfs_emit_at(buf, len, "[%.2d]%s\t[%.2d]%s\n",
+				     i, dongle->clients[i] ? "*" : "",
+				     i + half,
+				     dongle->clients[i + half] ? "*" : "");
 
-		sprintf(temp_buf, "[%.2d]%s\n", i + half, active2 ? "*" : "");
-		strcat(local_buf, temp_buf);
-	}
-
-	return sysfs_emit(buf, local_buf);
+	return len;
 }
 
 static ssize_t poweroff_show(struct device *dev, struct device_attribute *attr,
@@ -564,9 +566,9 @@ static ssize_t poweroff_store(struct device *dev, struct device_attribute *attr,
 	return err ? err : count;
 }
 
-DEVICE_ATTR_RW(pairing);
-DEVICE_ATTR_RO(active_clients);
-DEVICE_ATTR_RW(poweroff);
+static DEVICE_ATTR_RW(pairing);
+static DEVICE_ATTR_RO(active_clients);
+static DEVICE_ATTR_RW(poweroff);
 
 static struct attribute *xone_dongle_attrs[] = {
 	&dev_attr_pairing.attr,
@@ -1351,7 +1353,7 @@ static int xone_dongle_process_message(struct xone_dongle *dongle,
 			dev_dbg(dongle->mt.dev, "%s: response %u: event %u\n",
 				__func__, seq, evt);
 
-		xone_mt76_handle_response(&dongle->mt, seq);
+		xone_mt76_handle_response(&dongle->mt, seq, evt);
 		return 0;
 	}
 
@@ -1381,18 +1383,21 @@ static int xone_dongle_process_message(struct xone_dongle *dongle,
 	return 0;
 }
 
-static int xone_dongle_process_buffer(struct xone_dongle *dongle,
+static void xone_dongle_process_buffer(struct xone_dongle *dongle,
 				      void *data, int len)
 {
 	struct sk_buff *skb;
 	int err;
 
 	if (!len)
-		return 0;
+		return;
 
 	skb = dev_alloc_skb(len);
-	if (!skb)
-		return -ENOMEM;
+	if (!skb) {
+		dev_err_ratelimited(dongle->mt.dev, "%s: no memory\n",
+				    __func__);
+		return;
+	}
 
 	skb_put_data(skb, data, len);
 
@@ -1405,8 +1410,6 @@ static int xone_dongle_process_buffer(struct xone_dongle *dongle,
 	}
 
 	dev_kfree_skb(skb);
-
-	return err;
 }
 
 /*
@@ -1441,11 +1444,8 @@ static void xone_dongle_complete_in(struct urb *urb)
 		goto resubmit;
 	}
 
-	err = xone_dongle_process_buffer(dongle, urb->transfer_buffer,
-					 urb->actual_length);
-	if (err)
-		dev_err(dongle->mt.dev, "%s: process failed: %d\n",
-			__func__, err);
+	xone_dongle_process_buffer(dongle, urb->transfer_buffer,
+				   urb->actual_length);
 
 resubmit:
 	/*
@@ -1543,6 +1543,21 @@ static int xone_dongle_init_urbs_out(struct xone_dongle *dongle)
 	return 0;
 }
 
+/* only after the busy URBs have been killed or poisoned */
+static void xone_dongle_free_urbs(struct xone_dongle *dongle)
+{
+	struct urb *urb;
+
+	while ((urb = usb_get_from_anchor(&dongle->urbs_out_idle)))
+		usb_free_urb(urb);
+
+	while ((urb = usb_get_from_anchor(&dongle->urbs_in_idle))) {
+		usb_free_coherent(urb->dev, urb->transfer_buffer_length,
+				  urb->transfer_buffer, urb->transfer_dma);
+		usb_free_urb(urb);
+	}
+}
+
 /*
  * Disconnect, suspend, shutdown and reset set STOP_LOADING without a lock,
  * while the firmware work keeps checking it.
@@ -1550,6 +1565,19 @@ static int xone_dongle_init_urbs_out(struct xone_dongle *dongle)
 static bool xone_dongle_fw_load_stopped(struct xone_dongle *dongle)
 {
 	return READ_ONCE(dongle->fw_state) == XONE_DONGLE_FW_STATE_STOP_LOADING;
+}
+
+/*
+ * If suspend stopped the load, stay in STOP_LOADING, so that resume knows it
+ * can start it over. A failure is only published if the load wasn't stopped in
+ * the meantime.
+ */
+static void xone_dongle_fw_load_failed(struct xone_dongle *dongle,
+				       const char *step, int err)
+{
+	if (cmpxchg(&dongle->fw_state, XONE_DONGLE_FW_STATE_PENDING,
+		    XONE_DONGLE_FW_STATE_ERROR) == XONE_DONGLE_FW_STATE_PENDING)
+		dev_err(dongle->mt.dev, "%s failed: %d\n", step, err);
 }
 
 static int xone_dongle_fw_requester(const struct firmware **fw,
@@ -1587,30 +1615,21 @@ static void xone_dongle_fw_load(struct work_struct *work)
 	char fwname[21];
 	int err;
 	u16 fw_product = dongle->product;
+	const char *step = "init URBs";
 
 	/* until the radio is up, see xone_dongle_handle_association() */
 	xone_dongle_ignore_associations(dongle);
 
 	if (fw_override_pid) {
-		dev_info(mt->dev, "Firmware overriden with PID=0x%04x", fw_override_pid);
+		dev_info(mt->dev, "Firmware overridden with PID=0x%04x\n", fw_override_pid);
 		fw_product = fw_override_pid;
 	}
 
 	sprintf(fwname, "xone_dongle_%04x.bin", fw_product);
 	err = xone_dongle_fw_requester(&fw, dongle, fwname);
 
-	/*
-	 * Nothing has touched the chip yet. If suspend stopped the load,
-	 * stay in STOP_LOADING, so that resume knows it can start it over.
-	 * A failure is only published if the load wasn't stopped in the
-	 * meantime.
-	 */
 	if (err) {
-		if (cmpxchg(&dongle->fw_state, XONE_DONGLE_FW_STATE_PENDING,
-			    XONE_DONGLE_FW_STATE_ERROR) ==
-		    XONE_DONGLE_FW_STATE_PENDING)
-			dev_err(mt->dev, "%s: request firmware failed: %d\n",
-				__func__, err);
+		xone_dongle_fw_load_failed(dongle, "request firmware", err);
 		return;
 	}
 
@@ -1645,28 +1664,23 @@ static void xone_dongle_fw_load(struct work_struct *work)
 	}
 	release_firmware(fw);
 	if (err) {
-		/* as above, keep STOP_LOADING so that resume can retry */
-		if (cmpxchg(&dongle->fw_state, XONE_DONGLE_FW_STATE_PENDING,
-			    XONE_DONGLE_FW_STATE_ERROR) ==
-		    XONE_DONGLE_FW_STATE_PENDING)
-			dev_err(mt->dev, "%s: load firmware failed: %d\n",
-				__func__, err);
+		xone_dongle_fw_load_failed(dongle, "load firmware", err);
 		return;
 	}
 
 	err = xone_dongle_init_urbs_out(dongle);
 	if (err)
-		goto err_init_urbs;
+		goto err_free_urbs;
 
 	err = xone_dongle_init_urbs_in(dongle, XONE_MT_EP_IN_CMD,
 				       XONE_DONGLE_LEN_CMD_PKT);
 	if (err)
-		goto err_init_urbs;
+		goto err_free_urbs;
 
 	err = xone_dongle_init_urbs_in(dongle, XONE_MT_EP_IN_WLAN,
 				       XONE_DONGLE_LEN_WLAN_PKT);
 	if (err)
-		goto err_init_urbs;
+		goto err_free_urbs;
 
 	for (int i = 0; i < 3; i++) {
 		err = xone_mt76_init_radio(mt);
@@ -1678,9 +1692,8 @@ static void xone_dongle_fw_load(struct work_struct *work)
 		msleep(500);
 	}
 	if (err) {
-		dongle->fw_state = XONE_DONGLE_FW_STATE_ERROR;
-		dev_err(mt->dev, "%s: init radio failed: %d\n", __func__, err);
-		return;
+		step = "init radio";
+		goto err_free_urbs;
 	}
 
 	xone_dongle_accept_associations(dongle);
@@ -1707,9 +1720,11 @@ static void xone_dongle_fw_load(struct work_struct *work)
 	xone_dongle_restart_handshake_check(dongle);
 	return;
 
-err_init_urbs:
-	dongle->fw_state = XONE_DONGLE_FW_STATE_ERROR;
-	dev_err(mt->dev, "%s: init URBs failed: %d\n", __func__, err);
+err_free_urbs:
+	/* suspend doesn't stop them unless the firmware is ready */
+	usb_kill_anchored_urbs(&dongle->urbs_in_busy);
+	xone_dongle_free_urbs(dongle);
+	xone_dongle_fw_load_failed(dongle, step, err);
 }
 
 /*
@@ -1816,8 +1831,6 @@ static int xone_dongle_power_off_clients(struct xone_dongle *dongle)
 
 static void xone_dongle_destroy(struct xone_dongle *dongle)
 {
-	struct urb *urb;
-
 	if (dongle->fw_state < XONE_DONGLE_FW_STATE_ERROR) {
 		pr_debug("%s: Firmware not loaded, stopping work", __func__);
 		WRITE_ONCE(dongle->fw_state, XONE_DONGLE_FW_STATE_STOP_LOADING);
@@ -1847,14 +1860,7 @@ static void xone_dongle_destroy(struct xone_dongle *dongle)
 
 	usb_poison_anchored_urbs(&dongle->urbs_out_busy);
 
-	while ((urb = usb_get_from_anchor(&dongle->urbs_out_idle)))
-		usb_free_urb(urb);
-
-	while ((urb = usb_get_from_anchor(&dongle->urbs_in_idle))) {
-		usb_free_coherent(urb->dev, urb->transfer_buffer_length,
-				  urb->transfer_buffer, urb->transfer_dma);
-		usb_free_urb(urb);
-	}
+	xone_dongle_free_urbs(dongle);
 
 	mutex_destroy(&dongle->pairing_lock);
 }
@@ -1871,7 +1877,9 @@ static int xone_dongle_probe(struct usb_interface *intf,
 
 	dongle->mt.dev = &intf->dev;
 	dongle->mt.udev = interface_to_usbdev(intf);
-	xone_mt76_init(&dongle->mt);
+	err = xone_mt76_init(&dongle->mt);
+	if (err)
+		return err;
 
 	dongle->vendor = id->idVendor;
 	dongle->product = id->idProduct;
@@ -2161,7 +2169,6 @@ static void xone_dongle_shutdown(struct usb_interface *intf)
 static int xone_dongle_pre_reset(struct usb_interface *intf)
 {
 	struct xone_dongle *dongle = usb_get_intfdata(intf);
-	struct urb *urb;
 
 	pr_debug("%s", __func__);
 
@@ -2189,14 +2196,7 @@ static int xone_dongle_pre_reset(struct usb_interface *intf)
 
 	usb_kill_anchored_urbs(&dongle->urbs_out_busy);
 
-	while ((urb = usb_get_from_anchor(&dongle->urbs_out_idle)))
-		usb_free_urb(urb);
-
-	while ((urb = usb_get_from_anchor(&dongle->urbs_in_idle))) {
-		usb_free_coherent(urb->dev, urb->transfer_buffer_length,
-				  urb->transfer_buffer, urb->transfer_dma);
-		usb_free_urb(urb);
-	}
+	xone_dongle_free_urbs(dongle);
 
 	return 0;
 }
@@ -2218,7 +2218,6 @@ static int xone_dongle_post_reset(struct usb_interface *intf)
 static int xone_dongle_reset_resume(struct usb_interface *intf)
 {
 	struct xone_dongle *dongle = usb_get_intfdata(intf);
-	struct urb *urb;
 
 	pr_debug("%s", __func__);
 
@@ -2257,14 +2256,7 @@ static int xone_dongle_reset_resume(struct usb_interface *intf)
 
 	usb_kill_anchored_urbs(&dongle->urbs_out_busy);
 
-	while ((urb = usb_get_from_anchor(&dongle->urbs_out_idle)))
-		usb_free_urb(urb);
-
-	while ((urb = usb_get_from_anchor(&dongle->urbs_in_idle))) {
-		usb_free_coherent(urb->dev, urb->transfer_buffer_length,
-				  urb->transfer_buffer, urb->transfer_dma);
-		usb_free_urb(urb);
-	}
+	xone_dongle_free_urbs(dongle);
 
 	dongle->pairing_scan_idx = 0;
 	dongle->last_wlan_rx = 0;

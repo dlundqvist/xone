@@ -163,7 +163,7 @@ struct gip_adapter *gip_create_adapter(struct device *parent,
 	adap->id = ida_alloc(&gip_adapter_ida, GFP_KERNEL);
 	if (adap->id < 0) {
 		err = adap->id;
-		goto err_put_device;
+		goto err_free_adapter;
 	}
 
 	adap->clients_wq = alloc_ordered_workqueue("gip%d", 0, adap->id);
@@ -181,21 +181,23 @@ struct gip_adapter *gip_create_adapter(struct device *parent,
 	spin_lock_init(&adap->send_lock);
 
 	err = device_register(&adap->dev);
-	if (err)
-		goto err_destroy_queue;
+	if (err) {
+		destroy_workqueue(adap->clients_wq);
+		ida_free(&gip_adapter_ida, adap->id);
+		/* frees the adapter */
+		put_device(&adap->dev);
+		return ERR_PTR(err);
+	}
 
 	dev_dbg(&adap->dev, "%s: registered\n", __func__);
 
 	return adap;
 
-err_destroy_queue:
-	destroy_workqueue(adap->clients_wq);
-
 err_remove_ida:
 	ida_free(&gip_adapter_ida, adap->id);
 
-err_put_device:
-	put_device(&adap->dev);
+err_free_adapter:
+	kfree(adap);
 
 	return ERR_PTR(err);
 }
@@ -242,6 +244,8 @@ void gip_destroy_adapter(struct gip_adapter *adap)
 		if (!client)
 			continue;
 
+		cancel_delayed_work_sync(&client->work_chunk_ack);
+
 		if (device_is_registered(&client->dev))
 			device_unregister(&client->dev);
 		else
@@ -271,13 +275,16 @@ static void gip_register_client(struct work_struct *work)
 	 *
 	 * The unfortunate workaround, that at least works reliably is to add a
 	 * delay here. Since this is for human input device, one second is fine.
+	 *
+	 * Accessories, such as a chatpad, don't connect with it, so only wait
+	 * for the gamepad itself.
 	 */
-	msleep(700);
+	if (client->id == 0)
+		msleep(700);
 
 	client->dev.parent = &client->adapter->dev;
 	client->dev.type = &gip_client_type;
 	client->dev.bus = &gip_bus_type;
-	sema_init(&client->drv_lock, 1);
 	dev_set_name(&client->dev, "gip%d.%u", client->adapter->id, client->id);
 
 	err = device_register(&client->dev);
@@ -292,6 +299,8 @@ static void gip_unregister_client(struct work_struct *work)
 {
 	struct gip_client *client = container_of(work, typeof(*client),
 						 work_unregister);
+
+	cancel_delayed_work_sync(&client->work_chunk_ack);
 
 	if (!device_is_registered(&client->dev)) {
 		gip_free_unregistered_client(client);
@@ -317,8 +326,11 @@ struct gip_client *gip_get_client(struct gip_adapter *adap, u8 id)
 	client->id = id;
 	client->adapter = adap;
 	sema_init(&client->drv_lock, 1);
+	spin_lock_init(&client->chunk_lock);
 	INIT_WORK(&client->work_register, gip_register_client);
 	INIT_WORK(&client->work_unregister, gip_unregister_client);
+	spin_lock_init(&client->chunk_ack_lock);
+	INIT_DELAYED_WORK(&client->work_chunk_ack, gip_resend_chunk_ack);
 
 	adap->clients[id] = client;
 
@@ -335,6 +347,9 @@ void gip_add_client(struct gip_client *client)
 
 void gip_remove_client(struct gip_client *client)
 {
+	/* unregistering can take a while, and the ID may be used again */
+	gip_stop_chunk_ack(client);
+
 	client->adapter->clients[client->id] = NULL;
 	queue_work(client->adapter->clients_wq, &client->work_unregister);
 }

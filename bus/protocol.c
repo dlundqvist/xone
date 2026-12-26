@@ -4,8 +4,11 @@
  */
 
 #include <linux/slab.h>
+#include <linux/bitmap.h>
 #include <linux/bitfield.h>
 #include <linux/uuid.h>
+#include <linux/version.h>
+#include <linux/jiffies.h>
 
 #include "bus.h"
 
@@ -266,10 +269,10 @@ static int gip_get_actual_header_length(struct gip_header *hdr)
 	} while (pkt_len);
 
 	if (hdr->options & GIP_OPT_CHUNK) {
-		while (chunk_offset) {
+		do {
 			len++;
 			chunk_offset >>= 7;
-		}
+		} while (chunk_offset);
 	}
 
 	return len;
@@ -328,6 +331,8 @@ static int gip_init_chunk_buffer(struct gip_client *client,
 				 struct gip_chunk_buffer **buf,
 				 bool is_input)
 {
+	size_t map_offset;
+
 	/* offset is total length of all chunks */
 	if (hdr->chunk_offset > GIP_CHUNK_BUF_MAX_LENGTH)
 		return -EINVAL;
@@ -339,10 +344,14 @@ static int gip_init_chunk_buffer(struct gip_client *client,
 		*buf = NULL;
 	}
 
-	*buf = kzalloc(sizeof(**buf) + hdr->chunk_offset, GFP_ATOMIC);
+	map_offset = ALIGN(sizeof(**buf) + hdr->chunk_offset, sizeof(long));
+	*buf = kzalloc(map_offset +
+		       BITS_TO_LONGS(hdr->chunk_offset) * sizeof(long),
+		       GFP_ATOMIC);
 	if (!*buf)
 		return -ENOMEM;
 
+	(*buf)->map = (void *)*buf + map_offset;
 	(*buf)->header = *hdr;
 	/* clear GIP_OPT_ACKNOWLEDGE and GIP_OPT_CHUNK_START */
 	(*buf)->header.options &= ~(GIP_OPT_ACKNOWLEDGE | GIP_OPT_CHUNK_START);
@@ -408,6 +417,7 @@ err_unlock:
 static int gip_send_pkt(struct gip_client *client,
 			struct gip_header *hdr, void *data)
 {
+	unsigned long flags;
 	int err;
 
 	/* packet fits into single buffer */
@@ -420,28 +430,41 @@ static int gip_send_pkt(struct gip_client *client,
 	hdr->chunk_offset = hdr->packet_length;
 	hdr->packet_length = GIP_PKT_MAX_LENGTH;
 
-	err = gip_send_pkt_simple(client, hdr, data);
-	if (err)
-		return err;
+	/*
+	 * The client may acknowledge the first chunk before the buffer with
+	 * the remaining ones is ready. Make the handler wait for it.
+	 */
+	spin_lock_irqsave(&client->chunk_lock, flags);
 
 	/* allocate output buffer for all chunks */
 	err = gip_init_chunk_buffer(client, hdr, &client->chunk_buf_in, false);
 	if (err)
-		return err;
+		goto err_unlock;
 
 	if (data)
 		memcpy(client->chunk_buf_in->data, data, hdr->chunk_offset);
 
-	return 0;
+	err = gip_send_pkt_simple(client, hdr, data);
+	if (err) {
+		kfree(client->chunk_buf_in);
+		client->chunk_buf_in = NULL;
+		goto err_unlock;
+	}
+
+	/* the sequence number is set when sending the first chunk */
+	client->chunk_buf_in->header.sequence = hdr->sequence;
+
+err_unlock:
+	spin_unlock_irqrestore(&client->chunk_lock, flags);
+
+	return err;
 }
 
-static int gip_acknowledge_pkt(struct gip_client *client,
-			       struct gip_header *ack)
+static int gip_acknowledge_len(struct gip_client *client,
+			       struct gip_header *ack, u32 len, u32 remaining)
 {
-	struct gip_chunk_buffer *buf = client->chunk_buf_out;
 	struct gip_header hdr = {};
 	struct gip_pkt_acknowledge pkt = {};
-	u32 len = ack->chunk_offset + ack->packet_length;
 
 	hdr.command = GIP_CMD_ACKNOWLEDGE;
 	hdr.options = client->id | GIP_OPT_INTERNAL;
@@ -451,14 +474,26 @@ static int gip_acknowledge_pkt(struct gip_client *client,
 	pkt.command = ack->command;
 	pkt.options = client->id | GIP_OPT_INTERNAL;
 	pkt.length = cpu_to_le16(len);
-
-	if ((ack->options & GIP_OPT_CHUNK) && buf)
-		pkt.remaining = cpu_to_le16(buf->length - len);
+	pkt.remaining = cpu_to_le16(remaining);
 
 	// gip_dbg(client, "%s: ACME(host) command=0x%02x, length=0x%04x\n",
 	// 	__func__, pkt.command, len);
 
 	return gip_send_pkt(client, &hdr, &pkt);
+}
+
+static int gip_acknowledge_pkt(struct gip_client *client,
+			       struct gip_header *ack)
+{
+	struct gip_chunk_buffer *buf = client->chunk_buf_out;
+
+	/* the device sends everything after the received part again */
+	if ((ack->options & GIP_OPT_CHUNK) && buf)
+		return gip_acknowledge_len(client, ack, buf->received,
+					   buf->length - buf->received);
+
+	return gip_acknowledge_len(client, ack,
+				   ack->chunk_offset + ack->packet_length, 0);
 }
 
 static int gip_request_identification(struct gip_client *client)
@@ -540,7 +575,15 @@ int gip_suggest_audio_format(struct gip_client *client,
 			     enum gip_audio_format out,
 			     bool chat)
 {
+	struct gip_audio_config *cfg_in = &client->audio_config_in;
+	struct gip_audio_config *cfg_out = &client->audio_config_out;
+	enum gip_audio_format old_in = cfg_in->format;
+	enum gip_audio_format old_out = cfg_out->format;
 	int err;
+
+	/* before sending: the answer is checked against these */
+	cfg_in->format = in;
+	cfg_out->format = out;
 
 	/* special handling for the chat headset */
 	if (chat)
@@ -551,11 +594,10 @@ int gip_suggest_audio_format(struct gip_client *client,
 
 	if (err) {
 		gip_err(client, "%s: set format failed: %d\n", __func__, err);
+		cfg_in->format = old_in;
+		cfg_out->format = old_out;
 		return err;
 	}
-
-	client->audio_config_in.format = in;
-	client->audio_config_out.format = out;
 
 	return 0;
 }
@@ -1138,15 +1180,12 @@ static int gip_drop_busy_pkt(struct gip_client *client, const char *func)
 	return 0;
 }
 
-static int gip_handle_pkt_acknowledge(struct gip_client *client,
-				      void *data, u32 len)
+/* called with chunk_lock held */
+static int gip_continue_chunks(struct gip_client *client,
+			       struct gip_pkt_acknowledge *pkt)
 {
-	struct gip_pkt_acknowledge *pkt = data;
 	struct gip_chunk_buffer *buf = client->chunk_buf_in;
 	struct gip_header hdr;
-
-	if (len != sizeof(*pkt))
-		return -EINVAL;
 
 	if (!buf)
 		return 0;
@@ -1179,11 +1218,36 @@ static int gip_handle_pkt_acknowledge(struct gip_client *client,
 	return gip_send_pkt_simple(client, &hdr, NULL);
 }
 
+static int gip_handle_pkt_acknowledge(struct gip_client *client,
+				      void *data, u32 len)
+{
+	unsigned long flags;
+	int err;
+
+	if (len != sizeof(struct gip_pkt_acknowledge))
+		return -EINVAL;
+
+	spin_lock_irqsave(&client->chunk_lock, flags);
+	err = gip_continue_chunks(client, data);
+	spin_unlock_irqrestore(&client->chunk_lock, flags);
+
+	return err;
+}
+
+/*
+ * Some devices (e.g. LucidSound LS35X) announce themselves twice within a few
+ * milliseconds. Asking for identification again makes them restart that
+ * transfer and derails the rest of the handshake. A later announcement can
+ * mean that the first request got lost, so don't ignore that.
+ */
+#define GIP_ANNOUNCE_REPEAT msecs_to_jiffies(100)
+
 static int gip_handle_pkt_announce(struct gip_client *client,
 				   void *data, u32 len)
 {
 	struct gip_pkt_announce *pkt = data;
 	struct gip_hardware *hw = &client->hardware;
+	int err;
 
 	if (len != sizeof(*pkt))
 		return -EINVAL;
@@ -1217,7 +1281,19 @@ static int gip_handle_pkt_announce(struct gip_client *client,
 		le16_to_cpu(pkt->hw_version.build),
 		le16_to_cpu(pkt->hw_version.revision));
 
-	return gip_request_identification(client);
+	if (client->identify_requested &&
+	    time_before64(get_jiffies_64(), client->identify_requested +
+					    GIP_ANNOUNCE_REPEAT)) {
+		gip_dbg(client, "%s: ignoring repeated announcement\n",
+			__func__);
+		return 0;
+	}
+
+	err = gip_request_identification(client);
+	if (!err)
+		client->identify_requested = get_jiffies_64();
+
+	return err;
 }
 
 static int gip_handle_pkt_status(struct gip_client *client,
@@ -1275,14 +1351,20 @@ static int gip_handle_pkt_extended(struct gip_client *client, void *data,
 	if (len > sizeof(*pkt) || len < GIP_PKT_MIN_SERIAL_LENGTH + 2)
 		return -EINVAL;
 
-	if (down_trylock(&client->drv_lock))
-		return gip_drop_busy_pkt(client, __func__);
-
+	/*
+	 * Not under drv_lock: the serial number isn't passed to the driver,
+	 * and probe requests it while holding the lock, so the reply would be
+	 * dropped if it arrived before probe returns.
+	 *
+	 * The input device can be registered at the same time and uses the
+	 * buffer as its uniq. Write the first character last, so that a part
+	 * of the serial number is less likely to be read.
+	 */
 	client->serial.len = len - 2;
-	memcpy(client->serial.data, pkt->serial, client->serial.len);
 	client->serial.data[client->serial.len] = '\0';
-
-	up(&client->drv_lock);
+	memcpy(client->serial.data + 1, pkt->serial + 1,
+	       client->serial.len - 1);
+	smp_store_release(&client->serial.data[0], pkt->serial[0]);
 
 	gip_dbg(client, "%s: serial number length: %u\n", __func__,
 		client->serial.len);
@@ -1653,6 +1735,116 @@ static int gip_dispatch_pkt(struct gip_client *client,
 	return 0;
 }
 
+/*
+ * The device only sends the empty chunk that completes a transfer once the
+ * last chunk has been acknowledged, and many devices wait for the
+ * acknowledgment of every chunk before sending the next one. If a chunk or its
+ * acknowledgment gets lost, they wait forever. So if nothing arrives, say
+ * again what was received, and the device continues from there.
+ */
+#define GIP_CHUNK_ACK_TIMEOUT msecs_to_jiffies(100)
+#define GIP_CHUNK_ACK_RETRIES 5
+
+/* system_wq is deprecated in favor of its explicit per-CPU name */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
+#define system_percpu_wq system_wq
+#endif
+
+/* call with chunk_ack_lock held */
+static void gip_schedule_chunk_ack(struct gip_client *client)
+{
+	client->chunk_ack_due = jiffies + GIP_CHUNK_ACK_TIMEOUT;
+	mod_delayed_work(system_percpu_wq, &client->work_chunk_ack,
+			 GIP_CHUNK_ACK_TIMEOUT);
+}
+
+/*
+ * Returns whether the chunk has to be acknowledged now. While a chunk is
+ * missing, the device gets one acknowledgment for the part before it. The
+ * chunks that were already on their way don't cause more of them, only
+ * gip_resend_chunk_ack() does.
+ */
+static bool gip_check_chunk_ack(struct gip_client *client,
+				struct gip_header *hdr, bool ack)
+{
+	struct gip_chunk_buffer *buf = client->chunk_buf_out;
+	bool gap = buf->received < buf->end;
+	unsigned long flags;
+
+	spin_lock_irqsave(&client->chunk_ack_lock, flags);
+
+	if (client->chunk_ack_received != buf->received) {
+		client->chunk_ack_received = buf->received;
+		client->chunk_ack_retries = 0;
+		client->chunk_ack_pending = false;
+		client->chunk_ack_asked = false;
+	} else if (gap && client->chunk_ack_asked) {
+		ack = false;
+		goto out;
+	}
+
+	client->chunk_ack = *hdr;
+	/* the buffer can be gone when it's acknowledged again */
+	client->chunk_ack_remaining = buf->length - buf->received;
+	client->chunk_ack_asked = gap && ack;
+
+	/* chunks that change nothing don't delay it */
+	if ((ack || !client->chunk_ack_pending) &&
+	    client->chunk_ack_retries < GIP_CHUNK_ACK_RETRIES) {
+		client->chunk_ack_pending = true;
+		gip_schedule_chunk_ack(client);
+	}
+
+out:
+	spin_unlock_irqrestore(&client->chunk_ack_lock, flags);
+
+	return ack;
+}
+
+void gip_stop_chunk_ack(struct gip_client *client)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&client->chunk_ack_lock, flags);
+	client->chunk_ack_pending = false;
+	client->chunk_ack_received = 0;
+	cancel_delayed_work(&client->work_chunk_ack);
+	spin_unlock_irqrestore(&client->chunk_ack_lock, flags);
+}
+
+void gip_resend_chunk_ack(struct work_struct *work)
+{
+	struct gip_client *client = container_of(to_delayed_work(work),
+						 typeof(*client),
+						 work_chunk_ack);
+	struct gip_header ack;
+	unsigned long flags;
+
+	spin_lock_irqsave(&client->chunk_ack_lock, flags);
+
+	/* stopped, or rearmed for a later transfer since this was queued */
+	if (!client->chunk_ack_pending ||
+	    time_before(jiffies, client->chunk_ack_due)) {
+		spin_unlock_irqrestore(&client->chunk_ack_lock, flags);
+		return;
+	}
+
+	ack = client->chunk_ack;
+	if (++client->chunk_ack_retries < GIP_CHUNK_ACK_RETRIES)
+		gip_schedule_chunk_ack(client);
+	else
+		client->chunk_ack_pending = false;
+
+	gip_dbg(client, "%s: no completion for command 0x%02x, acknowledging again\n",
+		__func__, ack.command);
+
+	/* under the lock, so that it can't be sent after the completion */
+	gip_acknowledge_len(client, &ack, client->chunk_ack_received,
+			    client->chunk_ack_remaining);
+
+	spin_unlock_irqrestore(&client->chunk_ack_lock, flags);
+}
+
 static int gip_process_pkt_chunked(struct gip_client *client,
 				   struct gip_header *hdr, void *data)
 {
@@ -1692,13 +1884,36 @@ static int gip_process_pkt_chunked(struct gip_client *client,
 		 * acknowledge last non-empty chunked packet even when
 		 * not asked in current chunk header
 		 */
-		bool last_chunk = (buf->length == len);
-		if ((hdr->options & GIP_OPT_ACKNOWLEDGE) || last_chunk) {
-			err = gip_acknowledge_pkt(client, hdr);
-			if (err)
-				return err;
-		}
+		bool last = buf->length == len;
+		bool was_complete = buf->received == buf->length;
+		bool ack = hdr->options & GIP_OPT_ACKNOWLEDGE;
+
 		memcpy(buf->data + hdr->chunk_offset, data, hdr->packet_length);
+		bitmap_set(buf->map, hdr->chunk_offset, hdr->packet_length);
+		buf->received = find_next_zero_bit(buf->map, buf->length,
+						   buf->received);
+		buf->end = max(buf->end, len);
+
+		/* or when this chunk filled the last gap */
+		if (!was_complete && buf->received == buf->length)
+			last = true;
+
+		if (gip_check_chunk_ack(client, hdr, ack || last))
+			return gip_acknowledge_pkt(client, hdr);
+
+		return 0;
+	}
+
+	/*
+	 * A chunk is missing: acknowledge the ones before it to get it again.
+	 * Don't rely on the offset here, some devices send a wrong one.
+	 */
+	if (buf->received < buf->end) {
+		gip_dbg(client, "%s: incomplete: 0x%04x/0x%04x\n", __func__,
+			buf->received, buf->end);
+		if (gip_check_chunk_ack(client, hdr, true))
+			return gip_acknowledge_pkt(client, hdr);
+
 		return 0;
 	}
 
@@ -1707,6 +1922,7 @@ static int gip_process_pkt_chunked(struct gip_client *client,
 	 * buffer first: handling the packet can remove the client (e.g. a
 	 * disconnect status), and it may be freed before this returns.
 	 */
+	gip_stop_chunk_ack(client);
 	client->chunk_buf_out = NULL;
 	err = gip_dispatch_pkt(client, hdr, buf->data, buf->length);
 	kfree(buf);
@@ -1720,6 +1936,8 @@ static int gip_process_pkt(struct gip_client *client,
 	int err;
 
 	if (hdr->options & GIP_OPT_CHUNK_START) {
+		/* a new transfer replaces any unfinished one */
+		gip_stop_chunk_ack(client);
 		err = gip_init_chunk_buffer(client, hdr,
 					    &client->chunk_buf_out, true);
 		if (err)

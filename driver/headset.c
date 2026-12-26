@@ -5,6 +5,8 @@
 
 #include <linux/module.h>
 #include <linux/hrtimer.h>
+#include <linux/kref.h>
+#include <linux/slab.h>
 #include <linux/version.h>
 #include <sound/control.h>
 #include <sound/core.h>
@@ -28,8 +30,9 @@
 #define GIP_HS_PID_CHAT 0x0111
 
 #define GIP_HS_MAX_RETRIES 6
+#define GIP_HS_CONFIG_DELAY msecs_to_jiffies(10)
 #define GIP_HS_POWER_ON_DELAY msecs_to_jiffies(250)
-#define GIP_HS_START_DELAY msecs_to_jiffies(500)
+#define GIP_HS_START_DELAY_MS 500
 
 static struct gip_vidpid GIP_HS_CHECK_AUTH_IDS[] = {
 	{ 0x1532, 0x0a16 }, // Razer Thresher
@@ -51,13 +54,15 @@ static const struct snd_pcm_hardware gip_headset_pcm_hw = {
 };
 
 struct gip_headset {
+	/* held by the bound driver and by the sound card */
+	struct kref kref;
 	struct gip_client *client;
 	struct gip_battery battery;
 	struct gip_auth auth;
 
 	bool chat_headset;
 
-	struct work_struct work_config;
+	struct delayed_work work_config;
 	struct delayed_work work_power_on;
 	struct work_struct work_register;
 	bool got_authenticated;
@@ -80,6 +85,28 @@ struct gip_headset {
 		snd_pcm_uframes_t period;
 	} playback, capture;
 };
+
+static void gip_headset_release(struct kref *kref)
+{
+	struct gip_headset *headset = container_of(kref, typeof(*headset),
+						   kref);
+
+	put_device(&headset->client->dev);
+	kfree(headset->buffer);
+	kfree(headset);
+}
+
+static void gip_headset_put(void *data)
+{
+	struct gip_headset *headset = data;
+
+	kref_put(&headset->kref, gip_headset_release);
+}
+
+static void gip_headset_card_free(struct snd_card *card)
+{
+	gip_headset_put(card->private_data);
+}
 
 static int gip_headset_pcm_open(struct snd_pcm_substream *sub)
 {
@@ -181,7 +208,8 @@ static bool gip_headset_advance_pointer(struct gip_headset_stream *stream,
 
 	stream->period += len;
 	if (stream->period >= period) {
-		stream->period -= period;
+		/* a packet can be longer than one period */
+		stream->period %= period;
 		return true;
 	}
 
@@ -211,6 +239,10 @@ static bool gip_headset_copy_capture(struct gip_headset_stream *stream,
 	unsigned char *dest = stream->substream->runtime->dma_area;
 	size_t buf_size = snd_pcm_lib_buffer_bytes(stream->substream);
 	size_t remaining = buf_size - stream->pointer;
+
+	/* the length comes from the device */
+	if (len > buf_size)
+		return false;
 
 	if (len <= remaining) {
 		memcpy(dest + stream->pointer, data, len);
@@ -262,7 +294,7 @@ static enum hrtimer_restart gip_headset_send_samples(struct hrtimer *timer)
  * start pcm devices then launch the work that
  * sends START every 500ms until an audio packet is received
  * or audio volume control command is received
- * or time out of 3 seconds (5 start message + 500ms timeout)
+ * or time out of 3.5 seconds (7 start messages, 500ms each)
  */
 static enum hrtimer_restart gip_headset_start_audio(struct hrtimer *timer)
 {
@@ -271,8 +303,8 @@ static enum hrtimer_restart gip_headset_start_audio(struct hrtimer *timer)
 	int err;
 
 	/*
-	 * check if the number of retries are elapsed (5) :
-	 * start audio anyway
+	 * check if the number of retries (GIP_HS_MAX_RETRIES, in addition to
+	 * the first try) has been exceeded : start audio anyway
 	 */
 	bool max_retries_reached =
 		(headset->start_counter > GIP_HS_MAX_RETRIES ? true : false);
@@ -290,7 +322,7 @@ static enum hrtimer_restart gip_headset_start_audio(struct hrtimer *timer)
 		return HRTIMER_NORESTART;
 	}
 
-	// otherwise resend START and wait for another GIP_HS_START_DELAY ms
+	// otherwise resend START and wait for another GIP_HS_START_DELAY_MS
 	headset->start_counter++;
 	dev_dbg(&headset->client->dev, "%s: send device start, try %d/%d.\n",
 		__func__, headset->start_counter, GIP_HS_MAX_RETRIES);
@@ -298,7 +330,7 @@ static enum hrtimer_restart gip_headset_start_audio(struct hrtimer *timer)
 	if (err)
 		dev_err(&headset->client->dev,
 			"%s: set power mode failed: %d\n", __func__, err);
-	hrtimer_forward_now(timer, ms_to_ktime(GIP_HS_START_DELAY));
+	hrtimer_forward_now(timer, ms_to_ktime(GIP_HS_START_DELAY_MS));
 
 	return HRTIMER_RESTART;
 }
@@ -330,10 +362,18 @@ static int gip_headset_init_pcm(struct gip_headset *headset)
 	struct snd_pcm *pcm;
 	int err;
 
-	err = snd_devm_card_new(&headset->client->dev, SNDRV_DEFAULT_IDX1,
-				SNDRV_DEFAULT_STR1, THIS_MODULE, 0, &card);
+	/*
+	 * Not devres-managed: that would wait for userspace to close the card
+	 * when the client is removed, see gip_headset_remove().
+	 */
+	err = snd_card_new(&headset->client->dev, SNDRV_DEFAULT_IDX1,
+			   SNDRV_DEFAULT_STR1, THIS_MODULE, 0, &card);
 	if (err)
 		return err;
+
+	kref_get(&headset->kref);
+	card->private_data = headset;
+	card->private_free = gip_headset_card_free;
 
 	strscpy(card->driver, "xone-gip-headset", sizeof(card->driver));
 	strscpy(card->shortname, GIP_HS_NAME, sizeof(card->shortname));
@@ -372,19 +412,32 @@ static int gip_headset_init_pcm(struct gip_headset *headset)
 	return 0;
 
 err_free_card:
-	/* The card is devres-managed, but the client stays bound on failure. */
-	snd_card_free(card);
+	/* registration can fail after userspace has already opened the card */
+	snd_card_free_when_closed(card);
 	return err;
 }
 
 static void gip_headset_config(struct work_struct *work)
 {
-	struct gip_headset *headset = container_of(work,
+	struct gip_headset *headset = container_of(to_delayed_work(work),
 						   typeof(*headset),
 						   work_config);
 	struct gip_client *client = headset->client;
 	struct gip_info_element *fmts = client->audio_formats;
 	int err;
+
+	/*
+	 * The headset's answer is dropped until probe has returned and the
+	 * bus has released the lock, and it isn't sent again. Don't wait for
+	 * the lock: gip_headset_remove() holds it while canceling this work.
+	 */
+	if (down_trylock(&client->drv_lock)) {
+		schedule_delayed_work(&headset->work_config,
+				      GIP_HS_CONFIG_DELAY);
+		return;
+	}
+
+	up(&client->drv_lock);
 
 	dev_dbg(&client->dev, "%s: format=0x%02x/0x%02x\n", __func__,
 		fmts->data[0], fmts->data[1]);
@@ -451,19 +504,10 @@ static void gip_headset_register(struct work_struct *work)
 	struct gip_client *client = headset->client;
 	int err;
 
-	headset->buffer = devm_kzalloc(&client->dev,
-				       client->audio_config_out.buffer_size,
-				       GFP_KERNEL);
+	headset->buffer = kzalloc(client->audio_config_out.buffer_size,
+				  GFP_KERNEL);
 	if (!headset->buffer)
 		return;
-
-	dev_dbg(&client->dev, "%s: init pcm device.\n", __func__);
-	err = gip_headset_init_pcm(headset);
-	if (err) {
-		dev_err(&client->dev, "%s: init PCM failed: %d\n",
-			__func__, err);
-		return;
-	}
 
 	/* set hardware volume to maximum for headset jack */
 	/* standalone & chat headsets have physical volume controls */
@@ -489,6 +533,16 @@ static void gip_headset_register(struct work_struct *work)
 	if (err) {
 		dev_err(&client->dev, "%s: init audio in failed: %d\n",
 			__func__, err);
+		return;
+	}
+
+	/* only register the card once everything above has worked */
+	dev_dbg(&client->dev, "%s: init pcm device.\n", __func__);
+	err = gip_headset_init_pcm(headset);
+	if (err) {
+		dev_err(&client->dev, "%s: init PCM failed: %d\n",
+			__func__, err);
+		gip_disable_audio(client);
 		return;
 	}
 
@@ -599,15 +653,22 @@ static int gip_headset_probe(struct gip_client *client)
 	if (!fmts || !fmts->count)
 		return -ENODEV;
 
-	headset = devm_kzalloc(&client->dev, sizeof(*headset), GFP_KERNEL);
+	headset = kzalloc(sizeof(*headset), GFP_KERNEL);
 	if (!headset)
 		return -ENOMEM;
 
+	kref_init(&headset->kref);
+	get_device(&client->dev);
 	headset->client = client;
+
+	err = devm_add_action_or_reset(&client->dev, gip_headset_put, headset);
+	if (err)
+		return err;
+
 	headset->chat_headset = client->hardware.vendor == GIP_VID_MICROSOFT &&
 				client->hardware.product == GIP_HS_PID_CHAT;
 
-	INIT_WORK(&headset->work_config, gip_headset_config);
+	INIT_DELAYED_WORK(&headset->work_config, gip_headset_config);
 	INIT_DELAYED_WORK(&headset->work_power_on, gip_headset_power_on);
 	INIT_WORK(&headset->work_register, gip_headset_register);
 
@@ -630,8 +691,12 @@ static int gip_headset_probe(struct gip_client *client)
 
 	dev_set_drvdata(&client->dev, headset);
 
+	/* a new format is rejected while one from an earlier probe is set */
+	memset(&client->audio_config_in, 0, sizeof(client->audio_config_in));
+	memset(&client->audio_config_out, 0, sizeof(client->audio_config_out));
+
 	/* start audio configuration */
-	schedule_work(&headset->work_config);
+	schedule_delayed_work(&headset->work_config, 0);
 
 	return 0;
 }
@@ -640,12 +705,21 @@ static void gip_headset_remove(struct gip_client *client)
 {
 	struct gip_headset *headset = dev_get_drvdata(&client->dev);
 
-	cancel_work_sync(&headset->work_config);
+	cancel_delayed_work_sync(&headset->work_config);
 	cancel_delayed_work_sync(&headset->work_power_on);
+	/* queues work_register, which starts the audio timer */
+	hrtimer_cancel(&headset->start_audio_timer);
 	cancel_work_sync(&headset->work_register);
 	hrtimer_cancel(&headset->timer);
-	hrtimer_cancel(&headset->start_audio_timer);
 	gip_disable_audio(client);
+
+	/*
+	 * Don't wait for userspace to close the card: during system suspend
+	 * the USB core disconnects the wired driver after userspace has been
+	 * frozen, so it would never return.
+	 */
+	if (headset->card)
+		snd_card_free_when_closed(headset->card);
 }
 
 static struct gip_driver gip_headset_driver = {

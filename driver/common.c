@@ -47,10 +47,13 @@ int gip_init_battery(struct gip_battery *batt, struct gip_client *client,
 		     const char *name)
 {
 	struct power_supply_config cfg = {};
+	struct power_supply *supply;
 
+	/*
+	 * Status and capacity are zeroed (unknown) already. Don't set them
+	 * here, gip_report_battery() may have been called before.
+	 */
 	batt->name = name;
-	batt->status = POWER_SUPPLY_STATUS_UNKNOWN;
-	batt->capacity = POWER_SUPPLY_CAPACITY_LEVEL_UNKNOWN;
 
 	batt->desc.name = dev_name(&client->dev);
 	batt->desc.type = POWER_SUPPLY_TYPE_BATTERY;
@@ -60,15 +63,16 @@ int gip_init_battery(struct gip_battery *batt, struct gip_client *client,
 
 	cfg.drv_data = batt;
 
-	batt->supply = devm_power_supply_register(&client->dev, &batt->desc,
-						  &cfg);
-	if (IS_ERR(batt->supply)) {
+	supply = devm_power_supply_register(&client->dev, &batt->desc, &cfg);
+	if (IS_ERR(supply)) {
 		dev_err(&client->dev, "%s: register failed: %ld\n",
-			__func__, PTR_ERR(batt->supply));
-		return PTR_ERR(batt->supply);
+			__func__, PTR_ERR(supply));
+		return PTR_ERR(supply);
 	}
 
-	power_supply_powers(batt->supply, &client->dev);
+	power_supply_powers(supply, &client->dev);
+	/* pairs with gip_report_battery(), which can run at the same time */
+	smp_store_release(&batt->supply, supply);
 
 	return 0;
 }
@@ -78,6 +82,8 @@ void gip_report_battery(struct gip_battery *batt,
 			enum gip_battery_type type,
 			enum gip_battery_level level)
 {
+	struct power_supply *supply;
+
 	if (type == GIP_BATT_TYPE_NONE)
 		batt->status = POWER_SUPPLY_STATUS_NOT_CHARGING;
 	else
@@ -94,8 +100,10 @@ void gip_report_battery(struct gip_battery *batt,
 	else if (level == GIP_BATT_LEVEL_FULL)
 		batt->capacity = POWER_SUPPLY_CAPACITY_LEVEL_FULL;
 
-	if (batt->supply)
-		power_supply_changed(batt->supply);
+	/* pairs with gip_init_battery() */
+	supply = smp_load_acquire(&batt->supply);
+	if (supply)
+		power_supply_changed(supply);
 }
 EXPORT_SYMBOL_GPL(gip_report_battery);
 
@@ -103,6 +111,7 @@ static void gip_led_brightness_set(struct led_classdev *dev,
 				   enum led_brightness brightness)
 {
 	struct gip_led *led = container_of(dev, typeof(*led), dev);
+	unsigned long flags;
 	int err;
 
 	if (dev->flags & LED_UNREGISTERING)
@@ -110,7 +119,9 @@ static void gip_led_brightness_set(struct led_classdev *dev,
 
 	dev_dbg(&led->client->dev, "%s: brightness=%d\n", __func__, brightness);
 
+	spin_lock_irqsave(&led->lock, flags);
 	err = gip_set_led_mode(led->client, led->mode, brightness);
+	spin_unlock_irqrestore(&led->lock, flags);
 	if (err)
 		dev_err(&led->client->dev, "%s: set LED mode failed: %d\n",
 			__func__, err);
@@ -122,7 +133,7 @@ static ssize_t gip_led_mode_show(struct device *dev,
 	struct led_classdev *cdev = dev_get_drvdata(dev);
 	struct gip_led *led = container_of(cdev, typeof(*led), dev);
 
-	return sysfs_emit(buf, "%u\n", led->mode);
+	return sysfs_emit(buf, "%u\n", READ_ONCE(led->mode));
 }
 
 static ssize_t gip_led_mode_store(struct device *dev,
@@ -131,6 +142,7 @@ static ssize_t gip_led_mode_store(struct device *dev,
 {
 	struct led_classdev *cdev = dev_get_drvdata(dev);
 	struct gip_led *led = container_of(cdev, typeof(*led), dev);
+	unsigned long flags;
 	u8 mode;
 	int err;
 
@@ -139,9 +151,13 @@ static ssize_t gip_led_mode_store(struct device *dev,
 		return err;
 
 	dev_dbg(&led->client->dev, "%s: mode=%u\n", __func__, mode);
-	led->mode = mode;
 
+	spin_lock_irqsave(&led->lock, flags);
 	err = gip_set_led_mode(led->client, mode, cdev->brightness);
+	if (!err)
+		WRITE_ONCE(led->mode, mode);
+	spin_unlock_irqrestore(&led->lock, flags);
+
 	if (err) {
 		dev_err(&led->client->dev, "%s: set LED mode failed: %d\n",
 			__func__, err);
@@ -185,6 +201,7 @@ int gip_init_led(struct gip_led *led, struct gip_client *client)
 
 	led->client = client;
 	led->mode = GIP_LED_ON;
+	spin_lock_init(&led->lock);
 
 	err = devm_led_classdev_register(&client->dev, &led->dev);
 	if (err)

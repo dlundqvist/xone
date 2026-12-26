@@ -369,13 +369,14 @@ static int xone_wired_disable_audio(struct gip_adapter *adap)
 	if (!port->dev)
 		return -ENOTSUPP;
 
-	intf = to_usb_interface(port->dev);
-	if (!intf->cur_altsetting->desc.bAlternateSetting)
-		return -EALREADY;
-
 	usb_kill_urb(port->urb_in);
 	usb_kill_anchored_urbs(&port->urbs_out_busy);
 	xone_wired_free_urbs(port);
+
+	/* the USB core does this if the interface has been unbound already */
+	intf = to_usb_interface(port->dev);
+	if (!intf->cur_altsetting->desc.bAlternateSetting)
+		return -EALREADY;
 
 	return usb_set_interface(wired->udev, XONE_WIRED_INTF_AUDIO, 0);
 }
@@ -431,6 +432,17 @@ static int xone_wired_init_data_port(struct xone_wired *wired,
 	return 0;
 }
 
+/* the USB core doesn't do this when the data interface is unbound */
+static void xone_wired_release_audio_port(struct xone_wired *wired)
+{
+	struct usb_interface *intf = usb_ifnum_to_if(wired->udev,
+						     XONE_WIRED_INTF_AUDIO);
+
+	/* does nothing if it isn't bound to this driver */
+	if (intf)
+		usb_driver_release_interface(&xone_wired_driver, intf);
+}
+
 static int xone_wired_init_audio_port(struct xone_wired *wired)
 {
 	struct xone_wired_port *port = &wired->audio_port;
@@ -483,7 +495,9 @@ static int xone_wired_probe(struct usb_interface *intf,
 	wired->udev = interface_to_usbdev(intf);
 
 	/* newer devices require a reset after system sleep */
-	usb_reset_device(wired->udev);
+	/* GameSir dongles re-enumerate on reset, which makes probing loop forever */
+	if (le16_to_cpu(wired->udev->descriptor.idVendor) != 0x3537)
+		usb_reset_device(wired->udev);
 
 	err = xone_wired_init_data_port(wired, intf);
 	if (err)
@@ -491,12 +505,14 @@ static int xone_wired_probe(struct usb_interface *intf,
 
 	err = xone_wired_init_audio_port(wired);
 	if (err)
-		return err;
+		goto err_release_audio;
 
 	wired->adapter = gip_create_adapter(&intf->dev, &xone_wired_adapter_ops,
 					    XONE_WIRED_NUM_AUDIO_PKTS);
-	if (IS_ERR(wired->adapter))
-		return PTR_ERR(wired->adapter);
+	if (IS_ERR(wired->adapter)) {
+		err = PTR_ERR(wired->adapter);
+		goto err_release_audio;
+	}
 
 	dev_set_drvdata(&wired->adapter->dev, wired);
 
@@ -518,6 +534,8 @@ static int xone_wired_probe(struct usb_interface *intf,
 err_free_urbs:
 	xone_wired_free_urbs(&wired->data_port);
 	gip_destroy_adapter(wired->adapter);
+err_release_audio:
+	xone_wired_release_audio_port(wired);
 
 	return err;
 }
@@ -540,6 +558,7 @@ static void xone_wired_disconnect(struct usb_interface *intf)
 	xone_wired_free_urbs(&wired->data_port);
 
 	usb_set_intfdata(intf, NULL);
+	xone_wired_release_audio_port(wired);
 }
 
 static const struct usb_device_id xone_wired_id_table[] = {

@@ -37,3 +37,32 @@ jobs:
           make -C "$KDIR" M="$PWD" clean
           make -C "$KDIR" M="$PWD" XONE_WIRED=0 modules
           test ! -e xone_wired.ko
+
+  protocol:
+    name: 'Protocol tests'
+    runs-on: 'ubuntu-24.04'
+    steps:
+      - name: 'Install headers of the running kernel'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y "linux-headers-$(uname -r)"
+
+      - name: 'Checkout'
+        uses: 'actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0' # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: 'Build'
+        run: make -C "/lib/modules/$(uname -r)/build" M="$PWD" XONE_TEST=1 modules
+
+      - name: 'Run'
+        run: |
+          modinfo -F depends xone_gip.ko | tr ',' '\n' | xargs -r sudo modprobe -a
+          sudo dmesg --clear
+          sudo insmod xone_gip.ko
+          sudo insmod xone_gip_test.ko || failed=1
+          sudo dmesg > log
+          cat log
+          test -z "${failed:-}"
+          # the kernel can complain although all tests pass
+          ! grep -E 'BUG:|WARNING:|Oops|Call Trace' log

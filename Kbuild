@@ -22,3 +22,9 @@ obj-m := xone_gip.o \
 ifeq ($(XONE_WIRED),1)
 obj-m += xone_wired.o
 endif
+
+# only the protocol code and its tests, see tests/gip_test.c
+ifeq ($(XONE_TEST),1)
+xone_gip_test-y := tests/gip_test.o
+obj-m := xone_gip.o xone_gip_test.o
+endif

@@ -1543,6 +1543,21 @@ static int xone_dongle_init_urbs_out(struct xone_dongle *dongle)
 	return 0;
 }
 
+/* only after the busy URBs have been killed or poisoned */
+static void xone_dongle_free_urbs(struct xone_dongle *dongle)
+{
+	struct urb *urb;
+
+	while ((urb = usb_get_from_anchor(&dongle->urbs_out_idle)))
+		usb_free_urb(urb);
+
+	while ((urb = usb_get_from_anchor(&dongle->urbs_in_idle))) {
+		usb_free_coherent(urb->dev, urb->transfer_buffer_length,
+				  urb->transfer_buffer, urb->transfer_dma);
+		usb_free_urb(urb);
+	}
+}
+
 /*
  * Disconnect, suspend, shutdown and reset set STOP_LOADING without a lock,
  * while the firmware work keeps checking it.
@@ -1816,8 +1831,6 @@ static int xone_dongle_power_off_clients(struct xone_dongle *dongle)
 
 static void xone_dongle_destroy(struct xone_dongle *dongle)
 {
-	struct urb *urb;
-
 	if (dongle->fw_state < XONE_DONGLE_FW_STATE_ERROR) {
 		pr_debug("%s: Firmware not loaded, stopping work", __func__);
 		WRITE_ONCE(dongle->fw_state, XONE_DONGLE_FW_STATE_STOP_LOADING);
@@ -1847,14 +1860,7 @@ static void xone_dongle_destroy(struct xone_dongle *dongle)
 
 	usb_poison_anchored_urbs(&dongle->urbs_out_busy);
 
-	while ((urb = usb_get_from_anchor(&dongle->urbs_out_idle)))
-		usb_free_urb(urb);
-
-	while ((urb = usb_get_from_anchor(&dongle->urbs_in_idle))) {
-		usb_free_coherent(urb->dev, urb->transfer_buffer_length,
-				  urb->transfer_buffer, urb->transfer_dma);
-		usb_free_urb(urb);
-	}
+	xone_dongle_free_urbs(dongle);
 
 	mutex_destroy(&dongle->pairing_lock);
 }
@@ -2161,7 +2167,6 @@ static void xone_dongle_shutdown(struct usb_interface *intf)
 static int xone_dongle_pre_reset(struct usb_interface *intf)
 {
 	struct xone_dongle *dongle = usb_get_intfdata(intf);
-	struct urb *urb;
 
 	pr_debug("%s", __func__);
 
@@ -2189,14 +2194,7 @@ static int xone_dongle_pre_reset(struct usb_interface *intf)
 
 	usb_kill_anchored_urbs(&dongle->urbs_out_busy);
 
-	while ((urb = usb_get_from_anchor(&dongle->urbs_out_idle)))
-		usb_free_urb(urb);
-
-	while ((urb = usb_get_from_anchor(&dongle->urbs_in_idle))) {
-		usb_free_coherent(urb->dev, urb->transfer_buffer_length,
-				  urb->transfer_buffer, urb->transfer_dma);
-		usb_free_urb(urb);
-	}
+	xone_dongle_free_urbs(dongle);
 
 	return 0;
 }
@@ -2218,7 +2216,6 @@ static int xone_dongle_post_reset(struct usb_interface *intf)
 static int xone_dongle_reset_resume(struct usb_interface *intf)
 {
 	struct xone_dongle *dongle = usb_get_intfdata(intf);
-	struct urb *urb;
 
 	pr_debug("%s", __func__);
 
@@ -2257,14 +2254,7 @@ static int xone_dongle_reset_resume(struct usb_interface *intf)
 
 	usb_kill_anchored_urbs(&dongle->urbs_out_busy);
 
-	while ((urb = usb_get_from_anchor(&dongle->urbs_out_idle)))
-		usb_free_urb(urb);
-
-	while ((urb = usb_get_from_anchor(&dongle->urbs_in_idle))) {
-		usb_free_coherent(urb->dev, urb->transfer_buffer_length,
-				  urb->transfer_buffer, urb->transfer_dma);
-		usb_free_urb(urb);
-	}
+	xone_dongle_free_urbs(dongle);
 
 	dongle->pairing_scan_idx = 0;
 	dongle->last_wlan_rx = 0;

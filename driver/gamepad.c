@@ -40,9 +40,12 @@ MODULE_PARM_DESC(disable_rumble, "Disable gamepad rumble.");
 #define GIP_GP_IDLE_STICK_DELTA 4096
 #define GIP_GP_IDLE_TRIGGER_DELTA 64
 
+/* 10 days in minutes, the kernel's timers can't wait much longer */
+#define GIP_GP_IDLE_TIMEOUT_MAX (10 * 24 * 60)
+
 static unsigned int idle_timeout;
 module_param(idle_timeout, uint, 0644);
-MODULE_PARM_DESC(idle_timeout, "Power off the gamepad after this many minutes without input, 0 = never");
+MODULE_PARM_DESC(idle_timeout, "Power off the gamepad after this many minutes without input (at most 14400, i.e. 10 days), 0 = never");
 
 /* button offset from end of packet */
 #define GIP_GP_BTN_SHARE_OFFSET 18
@@ -173,9 +176,16 @@ struct gip_gamepad {
 	} idle;
 };
 
+/* in minutes */
+static unsigned int gip_gamepad_idle_timeout(void)
+{
+	return min_t(unsigned int, READ_ONCE(idle_timeout),
+		     GIP_GP_IDLE_TIMEOUT_MAX);
+}
+
 static void gip_gamepad_idle_touch(struct gip_gamepad *gamepad)
 {
-	unsigned int timeout = READ_ONCE(idle_timeout);
+	unsigned int timeout = gip_gamepad_idle_timeout();
 
 	if (timeout)
 		mod_delayed_work(system_power_efficient_wq, &gamepad->idle.work,
@@ -221,7 +231,7 @@ static void gip_gamepad_idle_work(struct work_struct *work)
 	struct gip_gamepad *gamepad = container_of(to_delayed_work(work),
 						   typeof(*gamepad),
 						   idle.work);
-	unsigned int timeout = READ_ONCE(idle_timeout);
+	unsigned int timeout = gip_gamepad_idle_timeout();
 	int err;
 
 	/* turned off while the timer was pending */

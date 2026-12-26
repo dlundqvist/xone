@@ -12,16 +12,16 @@
 #include "common.h"
 #include "../auth/auth.h"
 
-ushort trigger_rumble_mode = 0;
-MODULE_PARM_DESC(trigger_rumble_mode, "Trigger rumble mode. 0: disable, 1: pressure.");
-module_param(trigger_rumble_mode, ushort, 0644);
-
 /*
  * Parameter to disable rumble/vibration.
  */
 static bool disable_rumble = false;
 module_param(disable_rumble, bool, 0444);
 MODULE_PARM_DESC(disable_rumble, "Disable gamepad rumble.");
+
+static bool trigger_rumble;
+module_param(trigger_rumble, bool, 0644);
+MODULE_PARM_DESC(trigger_rumble, "Also rumble the triggers, depending on how far they are pressed.");
 
 #define GIP_GP_NAME "Microsoft Xbox Controller"
 
@@ -40,7 +40,8 @@ MODULE_PARM_DESC(disable_rumble, "Disable gamepad rumble.");
 #define GIP_GP_RUMBLE_DELAY msecs_to_jiffies(10)
 #define GIP_GP_RUMBLE_TRIGGER_DELAY msecs_to_jiffies(50)
 #define GIP_GP_RUMBLE_MAX 100
-#define GIP_GP_RUMBLE_TRIGGER_MAX 100
+#define GIP_GP_RUMBLE_RETRIES 5
+#define GIP_GP_TRIGGER_MAX 1023
 
 /* movement smaller than this does not count as activity (stick drift) */
 #define GIP_GP_IDLE_STICK_DELTA 4096
@@ -153,10 +154,10 @@ struct gip_gamepad_rumble {
 	struct timer_list timer;
 	struct gip_gamepad_pkt_rumble pkt;
 
-	u8 main_left;
-	u8 main_right;
-	u16 trig_pos_left;
-	u16 trig_pos_right;
+	/* how far the triggers are pressed */
+	u16 trigger_left;
+	u16 trigger_right;
+	u8 retries;
 
 	struct gip_gamepad *parent;
 	/* the gamepad is being removed, don't start the timer again */
@@ -256,6 +257,27 @@ static void gip_gamepad_idle_work(struct work_struct *work)
 	}
 }
 
+/* call with the rumble lock held, returns true if a motor has to change */
+static bool gip_gamepad_update_trigger_rumble(struct gip_gamepad_rumble *rumble)
+{
+	struct gip_gamepad_pkt_rumble *pkt = &rumble->pkt;
+	u32 level = 0;
+	u8 left, right;
+	bool changed;
+
+	if (READ_ONCE(trigger_rumble))
+		level = max(pkt->left, pkt->right);
+
+	left = level * rumble->trigger_left / GIP_GP_TRIGGER_MAX;
+	right = level * rumble->trigger_right / GIP_GP_TRIGGER_MAX;
+	changed = left != pkt->left_trigger || right != pkt->right_trigger;
+
+	pkt->left_trigger = left;
+	pkt->right_trigger = right;
+
+	return changed;
+}
+
 static void gip_gamepad_send_rumble(struct timer_list *timer)
 {
 	struct gip_gamepad_rumble *rumble =
@@ -267,35 +289,34 @@ static void gip_gamepad_send_rumble(struct timer_list *timer)
 
 	struct gip_gamepad *gamepad = rumble->parent;
 	unsigned long flags;
+	int err;
 
 	spin_lock_irqsave(&rumble->lock, flags);
 
-	u8 left_main = rumble->main_left;
-	u8 right_main = rumble->main_right;
+	if (rumble->stopped)
+		goto out_unlock;
 
-	u16 trig_l = rumble->trig_pos_left;
-	u16 trig_r = rumble->trig_pos_right;
+	/* started again while the last packet was about to be sent */
+	if (time_before(jiffies, rumble->last + GIP_GP_RUMBLE_DELAY)) {
+		mod_timer(&rumble->timer, rumble->last + GIP_GP_RUMBLE_DELAY);
+		goto out_unlock;
+	}
 
-	u8 pct_l = (trig_l * GIP_GP_RUMBLE_TRIGGER_MAX + 511) / 1023;
-	u8 pct_r = (trig_r * GIP_GP_RUMBLE_TRIGGER_MAX + 511) / 1023;
-
-	/*
-	 * we want to keep the rumbling at the triggers at the maximum
-	 * of the weak and strong main rumble
-	 */
-	u8 max_main = max(left_main, right_main);
-
-	u8 left_trigger = (max_main * pct_l + 50) / 100;
-	u8 right_trigger = (max_main * pct_r + 50) / 100;
-
-	rumble->pkt.left = left_main;
-	rumble->pkt.right = right_main;
-	rumble->pkt.left_trigger = trigger_rumble_mode == 1 ? left_trigger : 0;
-	rumble->pkt.right_trigger = trigger_rumble_mode == 1 ? right_trigger : 0;
-
-	gip_send_rumble(gamepad->client, &rumble->pkt, sizeof(rumble->pkt));
+	gip_gamepad_update_trigger_rumble(rumble);
+	err = gip_send_rumble(gamepad->client, &rumble->pkt,
+			      sizeof(rumble->pkt));
 	rumble->last = jiffies;
 
+	/* no free transfer or memory: without this, a motor could stay on */
+	if ((err == -ENOSPC || err == -ENOMEM) &&
+	    rumble->retries < GIP_GP_RUMBLE_RETRIES) {
+		rumble->retries++;
+		mod_timer(&rumble->timer, rumble->last + GIP_GP_RUMBLE_DELAY);
+	} else {
+		rumble->retries = 0;
+	}
+
+out_unlock:
 	spin_unlock_irqrestore(&rumble->lock, flags);
 }
 
@@ -312,16 +333,46 @@ static int gip_gamepad_queue_rumble(struct input_dev *dev, void *data,
 
 	spin_lock_irqsave(&rumble->lock, flags);
 
-	rumble->main_left = (mag_left * GIP_GP_RUMBLE_MAX + S16_MAX) / U16_MAX;
-	rumble->main_right = (mag_right * GIP_GP_RUMBLE_MAX + S16_MAX) / U16_MAX;
+	rumble->pkt.left = (mag_left * GIP_GP_RUMBLE_MAX + S16_MAX) / U16_MAX;
+	rumble->pkt.right = (mag_right * GIP_GP_RUMBLE_MAX + S16_MAX) / U16_MAX;
+	rumble->retries = 0;
 
-	/* delay rumble to work around firmware bug */
-	if (!rumble->stopped && !timer_pending(&rumble->timer))
+	/*
+	 * Delay rumble to work around firmware bug. The timer can be pending
+	 * for a trigger, which waits longer.
+	 */
+	if (!rumble->stopped)
 		mod_timer(&rumble->timer, rumble->last + GIP_GP_RUMBLE_DELAY);
 
 	spin_unlock_irqrestore(&rumble->lock, flags);
 
 	return 0;
+}
+
+/* the rumble of the triggers follows their position while an effect plays */
+static void gip_gamepad_move_triggers(struct gip_gamepad_rumble *rumble,
+				      struct gip_gamepad_pkt_input *pkt)
+{
+	u16 left = min_t(u16, le16_to_cpu(pkt->trigger_left),
+			 GIP_GP_TRIGGER_MAX);
+	u16 right = min_t(u16, le16_to_cpu(pkt->trigger_right),
+			  GIP_GP_TRIGGER_MAX);
+	unsigned long flags;
+
+	spin_lock_irqsave(&rumble->lock, flags);
+
+	rumble->trigger_left = left;
+	rumble->trigger_right = right;
+
+	/* also turns the motors off after the parameter was disabled */
+	if (gip_gamepad_update_trigger_rumble(rumble)) {
+		rumble->retries = 0;
+		if (!rumble->stopped && !timer_pending(&rumble->timer))
+			mod_timer(&rumble->timer,
+				  rumble->last + GIP_GP_RUMBLE_TRIGGER_DELAY);
+	}
+
+	spin_unlock_irqrestore(&rumble->lock, flags);
 }
 
 static int gip_gamepad_init_rumble(struct gip_gamepad *gamepad)
@@ -338,7 +389,8 @@ static int gip_gamepad_init_rumble(struct gip_gamepad *gamepad)
 	rumble->pkt.duration = 0xff;
 	rumble->pkt.repeat = 0xeb;
 	rumble->parent = gamepad;
-	gip_gamepad_send_rumble(&rumble->timer);
+	gip_send_rumble(gamepad->client, &rumble->pkt, sizeof(rumble->pkt));
+	rumble->last = jiffies;
 
 	// Return if rumble is disabled.
 	if (disable_rumble) {
@@ -524,28 +576,17 @@ static int gip_gamepad_op_firmware(struct gip_client *client, void *data,
 static int gip_gamepad_op_input(struct gip_client *client, void *data, u32 len)
 {
 	struct gip_gamepad *gamepad = dev_get_drvdata(&client->dev);
-	struct gip_gamepad_rumble *rumble = &gamepad->rumble;
 	struct gip_gamepad_pkt_input *pkt = data;
 	struct input_dev *dev = gamepad->input.dev;
 	u16 buttons;
 	u8 share_offset = GIP_GP_BTN_SHARE_OFFSET;
-    unsigned long flags;
 	u8 share = 0;
 	bool active;
 
 	if (len < sizeof(*pkt))
 		return -EINVAL;
 
-	spin_lock_irqsave(&rumble->lock, flags);
-
-	rumble->trig_pos_left = le16_to_cpu(pkt->trigger_left);
-	rumble->trig_pos_right = le16_to_cpu(pkt->trigger_right);
-
-	/* delay rumble to work around firmware bug */
-	if (!timer_pending(&rumble->timer) && trigger_rumble_mode == 1)
-		mod_timer(&rumble->timer, rumble->last + GIP_GP_RUMBLE_TRIGGER_DELAY);
-
-	spin_unlock_irqrestore(&rumble->lock, flags);
+	gip_gamepad_move_triggers(&gamepad->rumble, pkt);
 
 	buttons = le16_to_cpu(pkt->buttons);
 

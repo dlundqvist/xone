@@ -913,6 +913,7 @@ static int xone_mt76_get_channel_power(struct xone_mt76 *mt,
 static int xone_mt76_evaluate_channels(struct xone_mt76 *mt)
 {
 	struct xone_mt76_channel *chan;
+	bool is_5ghz, found_5ghz = false;
 	int i, err, pow = 0;
 
 	mt->channel = NULL;
@@ -931,11 +932,18 @@ static int xone_mt76_evaluate_channels(struct xone_mt76 *mt)
 		if (err)
 			return err;
 
-		/* pick the highest power channel seen first */
-		/* the last channel might not be the best one */
-		if (chan->power > pow) {
+		/*
+		 * Pick the first channel with the highest power, but prefer
+		 * 5 GHz even if a 2.4 GHz channel has more: some adapters
+		 * differ by only 1 dB, and 2.4 GHz is usually more crowded.
+		 * The 2.4 GHz channels come first in the table.
+		 */
+		is_5ghz = chan->bandwidth != MT_PHY_BW_20;
+		if (chan->power > pow ||
+		    (is_5ghz && !found_5ghz && chan->power)) {
 			mt->channel = chan;
 			pow = chan->power;
+			found_5ghz = is_5ghz;
 		}
 
 		dev_dbg(mt->dev, "%s: channel=%u, power=%u\n", __func__,

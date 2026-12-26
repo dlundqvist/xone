@@ -81,10 +81,16 @@ struct gip_client {
 	spinlock_t chunk_ack_lock;
 	struct delayed_work work_chunk_ack;
 	struct gip_header chunk_ack;
+	u32 chunk_ack_received;
+	u32 chunk_ack_remaining;
 	unsigned long chunk_ack_due;
 	bool chunk_ack_pending;
+	/* the device was asked for what comes after chunk_ack_received */
+	bool chunk_ack_asked;
 	u8 chunk_ack_retries;
 	struct gip_hardware hardware;
+	/* when it was last asked to identify itself, 0 = never */
+	u64 identify_requested;
 
 	struct gip_info_element *client_commands;
 	struct gip_info_element *firmware_versions;

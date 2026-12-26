@@ -77,6 +77,11 @@ struct gip_header {
 struct gip_chunk_buffer {
 	struct gip_header header;
 	u32 length;
+	/* bytes received without a gap from the start, and a bit for each */
+	u32 received;
+	unsigned long *map;
+	/* end of the furthest chunk that was received */
+	u32 end;
 	u8 data[];
 };
 

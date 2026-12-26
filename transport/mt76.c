@@ -165,6 +165,7 @@ static int xone_mt76_read_efuse(struct xone_mt76 *mt, u16 addr,
 				void *data, int len)
 {
 	u32 ctrl, offset, val;
+	__le32 data_le;
 	int i, err, remaining;
 
 	err = xone_mt76_read_register(mt, MT_EFUSE_CTRL, &ctrl);
@@ -194,7 +195,9 @@ static int xone_mt76_read_efuse(struct xone_mt76 *mt, u16 addr,
 
 		remaining = min_t(int, len - i, sizeof(u32));
 
-		memcpy(data + i, &val, remaining);
+		/* the callers expect the bytes as they are in the EFUSE */
+		data_le = cpu_to_le32(val);
+		memcpy(data + i, &data_le, remaining);
 	}
 
 	return 0;

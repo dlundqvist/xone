@@ -249,7 +249,6 @@ static int gip_auth2_handle_pkt_pubkey(struct gip_auth *auth,
 		return -EINVAL;
 
 	memcpy(auth->pubkey_client2, pkt->pubkey, sizeof(pkt->pubkey));
-	schedule_work(&auth->work_exchange_ecdh);
 
 	return 0;
 }
@@ -395,7 +394,6 @@ static int gip_auth_handle_pkt_certificate(struct gip_auth *auth,
 			return -EINVAL;
 
 		memcpy(auth->pubkey_client, data + i, GIP_AUTH_PUBKEY_LEN);
-		schedule_work(&auth->work_exchange_rsa);
 
 		return 0;
 	}
@@ -437,8 +435,6 @@ static int gip_auth_handle_pkt_finish(struct gip_auth *auth,
 			__func__);
 		return -EPROTO;
 	}
-
-	schedule_work(&auth->work_complete);
 
 	return 0;
 }
@@ -562,6 +558,26 @@ static int gip_auth_dispatch_pkt(struct gip_auth *auth,
 	}
 }
 
+/* the work can add the next packet to the transcript right away */
+static void gip_auth_schedule_reply(struct gip_auth *auth,
+				    enum gip_auth_command_handshake cmd)
+{
+	switch (cmd) {
+	case GIP_AUTH2_CMD_CLIENT_PUBKEY:
+		schedule_work(&auth->work_exchange_ecdh);
+		break;
+	case GIP_AUTH_CMD_CLIENT_CERTIFICATE:
+		schedule_work(&auth->work_exchange_rsa);
+		break;
+	case GIP_AUTH2_CMD_CLIENT_FINISH:
+	case GIP_AUTH_CMD_CLIENT_FINISH:
+		schedule_work(&auth->work_complete);
+		break;
+	default:
+		break;
+	}
+}
+
 static int gip_auth_process_pkt_data(struct gip_auth *auth, void *data, u32 len)
 {
 	struct gip_auth_header_full *hdr = data;
@@ -583,9 +599,15 @@ static int gip_auth_process_pkt_data(struct gip_auth *auth, void *data, u32 len)
 	if (err)
 		return err;
 
-	return crypto_shash_update(auth->shash_transcript,
-				   data + sizeof(hdr->handshake),
-				   len - sizeof(hdr->handshake));
+	err = crypto_shash_update(auth->shash_transcript,
+				  data + sizeof(hdr->handshake),
+				  len - sizeof(hdr->handshake));
+	if (err)
+		return err;
+
+	gip_auth_schedule_reply(auth, hdr->data.command);
+
+	return 0;
 }
 
 int gip_auth_process_pkt(struct gip_auth *auth, void *data, u32 len)

@@ -28,10 +28,10 @@
 - [x] Wireless devices (with Xbox Wireless Dongle)
 - [ ] Bluetooth devices (check out [`xpadneo`](https://github.com/atar-axis/xpadneo))
 
-Installing `xone` will disable the `xpad` kernel driver. If you only use the Xbox Wireless Dongle, you can install in
-dongle-only mode (`sudo make install-dongle`) to keep the in-tree `xpad` driver enabled for
-wired controllers. Otherwise, if you use Xbox or Xbox 360 peripherals alongside wired Xbox One controllers, install
-[`xpad-noone`](https://github.com/forkymcforkface/xpad-noone) as a replacement for `xpad`.
+If the `xpad` kernel driver is built as a module, installing `xone` makes `xone_wired` load before it, so that `xone`
+handles wired Xbox One and Xbox Series X|S controllers. `xpad` still handles Xbox and Xbox 360 controllers. If you only
+use the Xbox Wireless Dongle, you can install in dongle-only mode (`sudo make install-dongle`) to keep using `xpad` for
+all wired controllers.
 
 ## Important notes
 
@@ -194,15 +194,14 @@ passwd deck
 
 ### Using Xbox 360 controllers with xone
 
-`xone` doesn't support Xbox 360 controllers at all. When `xone_wired` is installed, `xone` disables `xpad` because
-`xpad` also handles wired Xbox One controllers.
+`xone` doesn't support Xbox 360 controllers at all, the in-tree `xpad` driver handles them. `xpad` also supports wired
+Xbox One controllers, so `xone_wired` has to be loaded before it. `install/modprobe.conf` takes care of that. If `xpad`
+is part of your initramfs, regenerate it after installing `xone`, and make sure that it also includes `xone_wired` and
+the installed modprobe configuration.
 
 If you only use the Xbox Wireless Dongle, install with `sudo make install-dongle` (`./install.sh --dongle-only`, or
 build with `XONE_WIRED=0` and use `install/modprobe-dongle.conf`). That omits `xone_wired` and leaves the in-tree
 `xpad` driver enabled for both Xbox 360 and wired Xbox One controllers.
-
-If you also want `xone_wired` for wired Xbox One controllers alongside Xbox 360 controllers, use
-[xpad-noone](https://github.com/forkymcforkface/xpad-noone) as a replacement for `xpad`.
 
 ## Wireless pairing
 

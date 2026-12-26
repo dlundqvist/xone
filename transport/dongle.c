@@ -1567,6 +1567,19 @@ static bool xone_dongle_fw_load_stopped(struct xone_dongle *dongle)
 	return READ_ONCE(dongle->fw_state) == XONE_DONGLE_FW_STATE_STOP_LOADING;
 }
 
+/*
+ * If suspend stopped the load, stay in STOP_LOADING, so that resume knows it
+ * can start it over. A failure is only published if the load wasn't stopped in
+ * the meantime.
+ */
+static void xone_dongle_fw_load_failed(struct xone_dongle *dongle,
+				       const char *step, int err)
+{
+	if (cmpxchg(&dongle->fw_state, XONE_DONGLE_FW_STATE_PENDING,
+		    XONE_DONGLE_FW_STATE_ERROR) == XONE_DONGLE_FW_STATE_PENDING)
+		dev_err(dongle->mt.dev, "%s failed: %d\n", step, err);
+}
+
 static int xone_dongle_fw_requester(const struct firmware **fw,
 				    struct xone_dongle *dongle,
 				    const char *fwname)
@@ -1602,6 +1615,7 @@ static void xone_dongle_fw_load(struct work_struct *work)
 	char fwname[21];
 	int err;
 	u16 fw_product = dongle->product;
+	const char *step = "init URBs";
 
 	/* until the radio is up, see xone_dongle_handle_association() */
 	xone_dongle_ignore_associations(dongle);
@@ -1614,18 +1628,8 @@ static void xone_dongle_fw_load(struct work_struct *work)
 	sprintf(fwname, "xone_dongle_%04x.bin", fw_product);
 	err = xone_dongle_fw_requester(&fw, dongle, fwname);
 
-	/*
-	 * Nothing has touched the chip yet. If suspend stopped the load,
-	 * stay in STOP_LOADING, so that resume knows it can start it over.
-	 * A failure is only published if the load wasn't stopped in the
-	 * meantime.
-	 */
 	if (err) {
-		if (cmpxchg(&dongle->fw_state, XONE_DONGLE_FW_STATE_PENDING,
-			    XONE_DONGLE_FW_STATE_ERROR) ==
-		    XONE_DONGLE_FW_STATE_PENDING)
-			dev_err(mt->dev, "%s: request firmware failed: %d\n",
-				__func__, err);
+		xone_dongle_fw_load_failed(dongle, "request firmware", err);
 		return;
 	}
 
@@ -1660,28 +1664,23 @@ static void xone_dongle_fw_load(struct work_struct *work)
 	}
 	release_firmware(fw);
 	if (err) {
-		/* as above, keep STOP_LOADING so that resume can retry */
-		if (cmpxchg(&dongle->fw_state, XONE_DONGLE_FW_STATE_PENDING,
-			    XONE_DONGLE_FW_STATE_ERROR) ==
-		    XONE_DONGLE_FW_STATE_PENDING)
-			dev_err(mt->dev, "%s: load firmware failed: %d\n",
-				__func__, err);
+		xone_dongle_fw_load_failed(dongle, "load firmware", err);
 		return;
 	}
 
 	err = xone_dongle_init_urbs_out(dongle);
 	if (err)
-		goto err_init_urbs;
+		goto err_free_urbs;
 
 	err = xone_dongle_init_urbs_in(dongle, XONE_MT_EP_IN_CMD,
 				       XONE_DONGLE_LEN_CMD_PKT);
 	if (err)
-		goto err_init_urbs;
+		goto err_free_urbs;
 
 	err = xone_dongle_init_urbs_in(dongle, XONE_MT_EP_IN_WLAN,
 				       XONE_DONGLE_LEN_WLAN_PKT);
 	if (err)
-		goto err_init_urbs;
+		goto err_free_urbs;
 
 	for (int i = 0; i < 3; i++) {
 		err = xone_mt76_init_radio(mt);
@@ -1693,9 +1692,8 @@ static void xone_dongle_fw_load(struct work_struct *work)
 		msleep(500);
 	}
 	if (err) {
-		dongle->fw_state = XONE_DONGLE_FW_STATE_ERROR;
-		dev_err(mt->dev, "%s: init radio failed: %d\n", __func__, err);
-		return;
+		step = "init radio";
+		goto err_free_urbs;
 	}
 
 	xone_dongle_accept_associations(dongle);
@@ -1722,9 +1720,11 @@ static void xone_dongle_fw_load(struct work_struct *work)
 	xone_dongle_restart_handshake_check(dongle);
 	return;
 
-err_init_urbs:
-	dongle->fw_state = XONE_DONGLE_FW_STATE_ERROR;
-	dev_err(mt->dev, "%s: init URBs failed: %d\n", __func__, err);
+err_free_urbs:
+	/* suspend doesn't stop them unless the firmware is ready */
+	usb_kill_anchored_urbs(&dongle->urbs_in_busy);
+	xone_dongle_free_urbs(dongle);
+	xone_dongle_fw_load_failed(dongle, step, err);
 }
 
 /*

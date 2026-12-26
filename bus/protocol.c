@@ -540,7 +540,15 @@ int gip_suggest_audio_format(struct gip_client *client,
 			     enum gip_audio_format out,
 			     bool chat)
 {
+	struct gip_audio_config *cfg_in = &client->audio_config_in;
+	struct gip_audio_config *cfg_out = &client->audio_config_out;
+	enum gip_audio_format old_in = cfg_in->format;
+	enum gip_audio_format old_out = cfg_out->format;
 	int err;
+
+	/* before sending: the answer is checked against these */
+	cfg_in->format = in;
+	cfg_out->format = out;
 
 	/* special handling for the chat headset */
 	if (chat)
@@ -551,11 +559,10 @@ int gip_suggest_audio_format(struct gip_client *client,
 
 	if (err) {
 		gip_err(client, "%s: set format failed: %d\n", __func__, err);
+		cfg_in->format = old_in;
+		cfg_out->format = old_out;
 		return err;
 	}
-
-	client->audio_config_in.format = in;
-	client->audio_config_out.format = out;
 
 	return 0;
 }

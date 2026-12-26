@@ -527,23 +527,30 @@ static int xone_mt76_send_firmware_part(struct xone_mt76 *mt, u32 offset,
 					const u8 *data, u32 len)
 {
 	struct sk_buff *skb;
-	u32 pos, chunk_len, complete;
+	u32 pos, data_len, chunk_len, complete;
 	int err;
 
 	for (pos = 0; pos < len; pos += XONE_MT_FW_CHUNK_SIZE) {
-		chunk_len = min_t(u32, len - pos, XONE_MT_FW_CHUNK_SIZE);
+		data_len = min_t(u32, len - pos, XONE_MT_FW_CHUNK_SIZE);
+		chunk_len = roundup(data_len, sizeof(u32));
 
-		skb = xone_mt76_alloc_message(chunk_len, GFP_KERNEL);
+		err = xone_mt76_write_register(mt, MT_FCE_DMA_ADDR |
+						   MT_VEND_TYPE_CFG,
+					       offset + pos);
+		if (err)
+			return err;
+
+		err = xone_mt76_write_register(mt, MT_FCE_DMA_LEN |
+						   MT_VEND_TYPE_CFG,
+					       chunk_len << 16);
+		if (err)
+			return err;
+
+		skb = xone_mt76_alloc_message(data_len, GFP_KERNEL);
 		if (!skb)
 			return -ENOMEM;
 
-		skb_put_data(skb, data + pos, chunk_len);
-		chunk_len = roundup(chunk_len, sizeof(u32));
-
-		xone_mt76_write_register(mt, MT_FCE_DMA_ADDR | MT_VEND_TYPE_CFG,
-					 offset + pos);
-		xone_mt76_write_register(mt, MT_FCE_DMA_LEN | MT_VEND_TYPE_CFG,
-					 chunk_len << 16);
+		skb_put_data(skb, data + pos, data_len);
 
 		err = xone_mt76_send_command(mt, skb, 0);
 		if (err)
@@ -562,9 +569,22 @@ static int xone_mt76_send_firmware_part(struct xone_mt76 *mt, u32 offset,
 static int xone_mt76_send_firmware(struct xone_mt76 *mt,
 				   const struct firmware *fw)
 {
+	static const struct {
+		u32 addr;
+		u32 val;
+	} setup[] = {
+		{ MT_USB_U3DMA_CFG | MT_VEND_TYPE_CFG,
+		  MT_USB_DMA_CFG_TX_BULK_EN | MT_USB_DMA_CFG_RX_BULK_EN },
+		{ MT_FCE_PSE_CTRL, 0x01 },
+		{ MT_TX_CPU_FROM_FCE_BASE_PTR, 0x00400230 },
+		{ MT_TX_CPU_FROM_FCE_MAX_COUNT, 0x01 },
+		{ MT_TX_CPU_FROM_FCE_CPU_DESC_IDX, 0x01 },
+		{ MT_FCE_PDMA_GLOBAL_CONF, 0x44 },
+		{ MT_FCE_SKIP_FS, 0x03 },
+	};
 	const struct mt76_fw_header *hdr;
 	u32 ilm_len, dlm_len;
-	int err;
+	int i, err;
 
 	if (fw->size < sizeof(*hdr))
 		return -EINVAL;
@@ -579,15 +599,11 @@ static int xone_mt76_send_firmware(struct xone_mt76 *mt,
 	dev_dbg(mt->dev, "%s: build=%.16s\n", __func__, hdr->build_time);
 
 	/* configure DMA, enable FCE and packet DMA */
-	xone_mt76_write_register(mt, MT_USB_U3DMA_CFG | MT_VEND_TYPE_CFG,
-				 MT_USB_DMA_CFG_TX_BULK_EN |
-				 MT_USB_DMA_CFG_RX_BULK_EN);
-	xone_mt76_write_register(mt, MT_FCE_PSE_CTRL, 0x01);
-	xone_mt76_write_register(mt, MT_TX_CPU_FROM_FCE_BASE_PTR, 0x00400230);
-	xone_mt76_write_register(mt, MT_TX_CPU_FROM_FCE_MAX_COUNT, 0x01);
-	xone_mt76_write_register(mt, MT_TX_CPU_FROM_FCE_CPU_DESC_IDX, 0x01);
-	xone_mt76_write_register(mt, MT_FCE_PDMA_GLOBAL_CONF, 0x44);
-	xone_mt76_write_register(mt, MT_FCE_SKIP_FS, 0x03);
+	for (i = 0; i < ARRAY_SIZE(setup); i++) {
+		err = xone_mt76_write_register(mt, setup[i].addr, setup[i].val);
+		if (err)
+			return err;
+	}
 
 	/* send instruction local memory */
 	err = xone_mt76_send_firmware_part(mt, XONE_MT_FW_ILM_OFFSET,
@@ -746,7 +762,10 @@ int xone_mt76_load_firmware(struct xone_mt76 *mt, const struct firmware *fw)
 	if (err)
 		return err;
 
-	xone_mt76_write_register(mt, MT_FCE_DMA_ADDR | MT_VEND_TYPE_CFG, 0);
+	err = xone_mt76_write_register(mt, MT_FCE_DMA_ADDR | MT_VEND_TYPE_CFG,
+				       0);
+	if (err)
+		return err;
 
 	/*
 	 * The warm-boot path (reset_firmware) applies an RF patch before

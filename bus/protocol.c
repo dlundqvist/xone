@@ -1275,14 +1275,20 @@ static int gip_handle_pkt_extended(struct gip_client *client, void *data,
 	if (len > sizeof(*pkt) || len < GIP_PKT_MIN_SERIAL_LENGTH + 2)
 		return -EINVAL;
 
-	if (down_trylock(&client->drv_lock))
-		return gip_drop_busy_pkt(client, __func__);
-
+	/*
+	 * Not under drv_lock: the serial number isn't passed to the driver,
+	 * and probe requests it while holding the lock, so the reply would be
+	 * dropped if it arrived before probe returns.
+	 *
+	 * The input device can be registered at the same time and uses the
+	 * buffer as its uniq. Write the first character last, so that a part
+	 * of the serial number is less likely to be read.
+	 */
 	client->serial.len = len - 2;
-	memcpy(client->serial.data, pkt->serial, client->serial.len);
 	client->serial.data[client->serial.len] = '\0';
-
-	up(&client->drv_lock);
+	memcpy(client->serial.data + 1, pkt->serial + 1,
+	       client->serial.len - 1);
+	smp_store_release(&client->serial.data[0], pkt->serial[0]);
 
 	gip_dbg(client, "%s: serial number length: %u\n", __func__,
 		client->serial.len);

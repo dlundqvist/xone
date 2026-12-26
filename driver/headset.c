@@ -494,14 +494,6 @@ static void gip_headset_register(struct work_struct *work)
 	if (!headset->buffer)
 		return;
 
-	dev_dbg(&client->dev, "%s: init pcm device.\n", __func__);
-	err = gip_headset_init_pcm(headset);
-	if (err) {
-		dev_err(&client->dev, "%s: init PCM failed: %d\n",
-			__func__, err);
-		return;
-	}
-
 	/* set hardware volume to maximum for headset jack */
 	/* standalone & chat headsets have physical volume controls */
 	if (client->id && !headset->chat_headset) {
@@ -526,6 +518,16 @@ static void gip_headset_register(struct work_struct *work)
 	if (err) {
 		dev_err(&client->dev, "%s: init audio in failed: %d\n",
 			__func__, err);
+		return;
+	}
+
+	/* only register the card once everything above has worked */
+	dev_dbg(&client->dev, "%s: init pcm device.\n", __func__);
+	err = gip_headset_init_pcm(headset);
+	if (err) {
+		dev_err(&client->dev, "%s: init PCM failed: %d\n",
+			__func__, err);
+		gip_disable_audio(client);
 		return;
 	}
 

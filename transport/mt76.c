@@ -9,6 +9,7 @@
 #include <linux/usb.h>
 #include <linux/firmware.h>
 #include <linux/ieee80211.h>
+#include <linux/overflow.h>
 
 #include "mt76.h"
 
@@ -600,7 +601,7 @@ static int xone_mt76_send_firmware(struct xone_mt76 *mt,
 	ilm_len = le32_to_cpu(hdr->ilm_len);
 	dlm_len = le32_to_cpu(hdr->dlm_len);
 
-	if (fw->size != sizeof(*hdr) + ilm_len + dlm_len)
+	if (fw->size != size_add(size_add(sizeof(*hdr), ilm_len), dlm_len))
 		return -EINVAL;
 
 	dev_dbg(mt->dev, "%s: build=%.16s\n", __func__, hdr->build_time);

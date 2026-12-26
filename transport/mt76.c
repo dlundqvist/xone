@@ -89,17 +89,16 @@ static int __xone_mt76_read_register(struct xone_mt76 *mt, u32 addr, u32 *val)
 			      USB_DIR_IN | USB_TYPE_VENDOR, addr >> 16, addr,
 			      &mt->control_data, sizeof(mt->control_data),
 			      XONE_MT_USB_TIMEOUT);
-	if (ret != sizeof(mt->control_data))
-		ret = -EREMOTEIO;
-
-	if (ret < 0) {
-		dev_err(mt->dev, "%s: control message failed: %d\n",
-			__func__, ret);
-		return ret;
+	if (ret == sizeof(mt->control_data)) {
+		*val = le32_to_cpu(mt->control_data);
+		return 0;
 	}
 
-	*val = le32_to_cpu(mt->control_data);
-	return 0;
+	if (ret >= 0)
+		ret = -EREMOTEIO;
+
+	dev_err(mt->dev, "%s: control message failed: %d\n", __func__, ret);
+	return ret;
 }
 
 static u32 xone_mt76_read_register(struct xone_mt76 *mt, u32 addr)

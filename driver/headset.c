@@ -31,7 +31,7 @@
 
 #define GIP_HS_MAX_RETRIES 6
 #define GIP_HS_POWER_ON_DELAY msecs_to_jiffies(250)
-#define GIP_HS_START_DELAY msecs_to_jiffies(500)
+#define GIP_HS_START_DELAY_MS 500
 
 static struct gip_vidpid GIP_HS_CHECK_AUTH_IDS[] = {
 	{ 0x1532, 0x0a16 }, // Razer Thresher
@@ -320,7 +320,7 @@ static enum hrtimer_restart gip_headset_start_audio(struct hrtimer *timer)
 		return HRTIMER_NORESTART;
 	}
 
-	// otherwise resend START and wait for another GIP_HS_START_DELAY ms
+	// otherwise resend START and wait for another GIP_HS_START_DELAY_MS
 	headset->start_counter++;
 	dev_dbg(&headset->client->dev, "%s: send device start, try %d/%d.\n",
 		__func__, headset->start_counter, GIP_HS_MAX_RETRIES);
@@ -328,7 +328,7 @@ static enum hrtimer_restart gip_headset_start_audio(struct hrtimer *timer)
 	if (err)
 		dev_err(&headset->client->dev,
 			"%s: set power mode failed: %d\n", __func__, err);
-	hrtimer_forward_now(timer, ms_to_ktime(GIP_HS_START_DELAY));
+	hrtimer_forward_now(timer, ms_to_ktime(GIP_HS_START_DELAY_MS));
 
 	return HRTIMER_RESTART;
 }

@@ -19,7 +19,7 @@
 #include "mt76.h"
 #include "../bus/bus.h"
 
-ushort fw_override_pid = 0;
+static ushort fw_override_pid;
 MODULE_PARM_DESC(fw_override, "Use firmware for the provided product ID instead of the one detected automatically");
 module_param_named(fw_override, fw_override_pid, ushort, 0600);
 
@@ -512,22 +512,18 @@ static ssize_t active_clients_show(struct device *dev,
 	struct usb_interface *intf = to_usb_interface(dev);
 	struct xone_dongle *dongle = usb_get_intfdata(intf);
 	int half = XONE_DONGLE_MAX_CLIENTS / 2;
-	char local_buf[150] = {};
-	char temp_buf[10] = {};
+	int i, len;
 
-	sprintf(local_buf, "Active clients: %u\n", atomic_read(&dongle->client_count));
-	for (int i = 0; i < half; ++i) {
-		bool active1 = dongle->clients[i] != NULL;
-		bool active2 = dongle->clients[i + half] != NULL;
+	len = sysfs_emit(buf, "Active clients: %u\n",
+			 atomic_read(&dongle->client_count));
 
-		sprintf(temp_buf, "[%.2d]%s\t", i, active1 ? "*" : "");
-		strcat(local_buf, temp_buf);
+	for (i = 0; i < half; i++)
+		len += sysfs_emit_at(buf, len, "[%.2d]%s\t[%.2d]%s\n",
+				     i, dongle->clients[i] ? "*" : "",
+				     i + half,
+				     dongle->clients[i + half] ? "*" : "");
 
-		sprintf(temp_buf, "[%.2d]%s\n", i + half, active2 ? "*" : "");
-		strcat(local_buf, temp_buf);
-	}
-
-	return sysfs_emit(buf, local_buf);
+	return len;
 }
 
 static ssize_t poweroff_show(struct device *dev, struct device_attribute *attr,
@@ -564,9 +560,9 @@ static ssize_t poweroff_store(struct device *dev, struct device_attribute *attr,
 	return err ? err : count;
 }
 
-DEVICE_ATTR_RW(pairing);
-DEVICE_ATTR_RO(active_clients);
-DEVICE_ATTR_RW(poweroff);
+static DEVICE_ATTR_RW(pairing);
+static DEVICE_ATTR_RO(active_clients);
+static DEVICE_ATTR_RW(poweroff);
 
 static struct attribute *xone_dongle_attrs[] = {
 	&dev_attr_pairing.attr,
@@ -1621,7 +1617,7 @@ static void xone_dongle_fw_load(struct work_struct *work)
 	xone_dongle_ignore_associations(dongle);
 
 	if (fw_override_pid) {
-		dev_info(mt->dev, "Firmware overriden with PID=0x%04x", fw_override_pid);
+		dev_info(mt->dev, "Firmware overridden with PID=0x%04x\n", fw_override_pid);
 		fw_product = fw_override_pid;
 	}
 

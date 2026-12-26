@@ -408,6 +408,7 @@ err_unlock:
 static int gip_send_pkt(struct gip_client *client,
 			struct gip_header *hdr, void *data)
 {
+	unsigned long flags;
 	int err;
 
 	/* packet fits into single buffer */
@@ -420,19 +421,28 @@ static int gip_send_pkt(struct gip_client *client,
 	hdr->chunk_offset = hdr->packet_length;
 	hdr->packet_length = GIP_PKT_MAX_LENGTH;
 
+	/*
+	 * The client may acknowledge the first chunk before the buffer with
+	 * the remaining ones is ready. Make the handler wait for it.
+	 */
+	spin_lock_irqsave(&client->chunk_lock, flags);
+
 	err = gip_send_pkt_simple(client, hdr, data);
 	if (err)
-		return err;
+		goto err_unlock;
 
 	/* allocate output buffer for all chunks */
 	err = gip_init_chunk_buffer(client, hdr, &client->chunk_buf_in, false);
 	if (err)
-		return err;
+		goto err_unlock;
 
 	if (data)
 		memcpy(client->chunk_buf_in->data, data, hdr->chunk_offset);
 
-	return 0;
+err_unlock:
+	spin_unlock_irqrestore(&client->chunk_lock, flags);
+
+	return err;
 }
 
 static int gip_acknowledge_pkt(struct gip_client *client,
@@ -1138,15 +1148,12 @@ static int gip_drop_busy_pkt(struct gip_client *client, const char *func)
 	return 0;
 }
 
-static int gip_handle_pkt_acknowledge(struct gip_client *client,
-				      void *data, u32 len)
+/* called with chunk_lock held */
+static int gip_continue_chunks(struct gip_client *client,
+			       struct gip_pkt_acknowledge *pkt)
 {
-	struct gip_pkt_acknowledge *pkt = data;
 	struct gip_chunk_buffer *buf = client->chunk_buf_in;
 	struct gip_header hdr;
-
-	if (len != sizeof(*pkt))
-		return -EINVAL;
 
 	if (!buf)
 		return 0;
@@ -1177,6 +1184,22 @@ static int gip_handle_pkt_acknowledge(struct gip_client *client,
 	client->chunk_buf_in = NULL;
 
 	return gip_send_pkt_simple(client, &hdr, NULL);
+}
+
+static int gip_handle_pkt_acknowledge(struct gip_client *client,
+				      void *data, u32 len)
+{
+	unsigned long flags;
+	int err;
+
+	if (len != sizeof(struct gip_pkt_acknowledge))
+		return -EINVAL;
+
+	spin_lock_irqsave(&client->chunk_lock, flags);
+	err = gip_continue_chunks(client, data);
+	spin_unlock_irqrestore(&client->chunk_lock, flags);
+
+	return err;
 }
 
 static int gip_handle_pkt_announce(struct gip_client *client,

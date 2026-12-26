@@ -74,7 +74,8 @@ struct xone_mt76 {
 	/* serializes commands that wait for a response */
 	struct mutex resp_lock;
 	wait_queue_head_t resp_wait;
-	u8 resp_seq;
+	/* sequence number (low byte) and event of the last response */
+	u16 resp;
 	u8 last_seq;
 	u8 resp_misses;
 };
@@ -84,7 +85,8 @@ void xone_mt76_prep_command(struct sk_buff *skb, enum mt76_mcu_cmd cmd);
 
 int xone_mt76_set_led_mode(struct xone_mt76 *mt, enum xone_mt76_led_mode mode);
 int xone_mt76_init(struct xone_mt76 *mt);
-void xone_mt76_handle_response(struct xone_mt76 *mt, u8 seq);
+void xone_mt76_handle_response(struct xone_mt76 *mt, u8 seq,
+			       enum xone_mt76_event evt);
 int xone_mt76_load_firmware(struct xone_mt76 *mt, const struct firmware *fw);
 int xone_mt76_init_radio(struct xone_mt76 *mt);
 int xone_mt76_suspend_radio(struct xone_mt76 *mt, bool system);

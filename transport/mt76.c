@@ -255,9 +255,10 @@ int xone_mt76_init(struct xone_mt76 *mt)
 }
 
 /* called from the IN URB completion for a command response */
-void xone_mt76_handle_response(struct xone_mt76 *mt, u8 seq)
+void xone_mt76_handle_response(struct xone_mt76 *mt, u8 seq,
+			       enum xone_mt76_event evt)
 {
-	WRITE_ONCE(mt->resp_seq, seq);
+	WRITE_ONCE(mt->resp, evt << 8 | seq);
 	wake_up(&mt->resp_wait);
 }
 
@@ -284,6 +285,7 @@ static int __xone_mt76_send_command(struct xone_mt76 *mt, struct sk_buff *skb,
 {
 	bool locked = false;
 	u8 seq = 0;
+	u16 resp;
 	int err;
 
 	if (wait && cmd && READ_ONCE(mt->wait_resp)) {
@@ -296,7 +298,7 @@ static int __xone_mt76_send_command(struct xone_mt76 *mt, struct sk_buff *skb,
 		/* 4-bit sequence number, 0 means no response */
 		seq = mt->last_seq % 15 + 1;
 		mt->last_seq = seq;
-		WRITE_ONCE(mt->resp_seq, 0);
+		WRITE_ONCE(mt->resp, 0);
 	}
 
 	xone_mt76_prep_command_seq(skb, cmd, seq);
@@ -307,9 +309,14 @@ static int __xone_mt76_send_command(struct xone_mt76 *mt, struct sk_buff *skb,
 
 	if (seq && !err) {
 		if (wait_event_timeout(mt->resp_wait,
-				       READ_ONCE(mt->resp_seq) == seq,
+				       ((resp = READ_ONCE(mt->resp)) & 0xff) == seq,
 				       msecs_to_jiffies(XONE_MT_USB_TIMEOUT))) {
 			mt->resp_misses = 0;
+			/* it isn't known if this is fatal, so only report it */
+			if (resp >> 8 != XONE_MT_EVT_CMD_DONE)
+				dev_warn(mt->dev,
+					 "%s: command %d failed: event %u\n",
+					 __func__, cmd, resp >> 8);
 		} else if (++mt->resp_misses < XONE_MT_MAX_RESP_MISSES) {
 			dev_dbg(mt->dev, "%s: no response to command %d\n",
 				__func__, cmd);

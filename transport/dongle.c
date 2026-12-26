@@ -1347,7 +1347,7 @@ static int xone_dongle_process_message(struct xone_dongle *dongle,
 			dev_dbg(dongle->mt.dev, "%s: response %u: event %u\n",
 				__func__, seq, evt);
 
-		xone_mt76_handle_response(&dongle->mt, seq);
+		xone_mt76_handle_response(&dongle->mt, seq, evt);
 		return 0;
 	}
 

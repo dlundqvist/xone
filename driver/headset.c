@@ -207,7 +207,8 @@ static bool gip_headset_advance_pointer(struct gip_headset_stream *stream,
 
 	stream->period += len;
 	if (stream->period >= period) {
-		stream->period -= period;
+		/* a packet can be longer than one period */
+		stream->period %= period;
 		return true;
 	}
 

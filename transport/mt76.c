@@ -17,6 +17,9 @@
 
 #define XONE_MT_POLL_RETRIES 50
 
+/* give up after this time if reads fail, each one can take a second */
+#define XONE_MT_POLL_ERR_TIMEOUT msecs_to_jiffies(2000)
+
 #define XONE_MT_RF_PATCH 0x0130
 #define XONE_MT_FW_LOAD_IVB 0x12
 #define XONE_MT_FW_ILM_OFFSET 0x080000
@@ -75,7 +78,7 @@ static char override_mac[ETH_ALEN] = { 0 };
 module_param_array(override_mac, byte, NULL, 0444);
 MODULE_PARM_DESC(override_mac, "Override MAC address (6 bytes), helps deconflict counterfeit adapters");
 
-static int __xone_mt76_read_register(struct xone_mt76 *mt, u32 addr, u32 *val)
+static int xone_mt76_read_register(struct xone_mt76 *mt, u32 addr, u32 *val)
 {
 	u8 req = MT_VEND_MULTI_READ;
 	int ret;
@@ -99,16 +102,6 @@ static int __xone_mt76_read_register(struct xone_mt76 *mt, u32 addr, u32 *val)
 
 	dev_err(mt->dev, "%s: control message failed: %d\n", __func__, ret);
 	return ret;
-}
-
-static u32 xone_mt76_read_register(struct xone_mt76 *mt, u32 addr)
-{
-	u32 val;
-
-	if (__xone_mt76_read_register(mt, addr, &val))
-		return 0;
-
-	return val;
 }
 
 static int xone_mt76_write_register(struct xone_mt76 *mt, u32 addr, u32 val)
@@ -146,42 +139,58 @@ static int xone_mt76_load_ivb(struct xone_mt76 *mt)
 			       XONE_MT_USB_TIMEOUT);
 }
 
-static bool xone_mt76_poll(struct xone_mt76 *mt, u32 offset, u32 mask, u32 val)
+/* a failed read doesn't count as a match, but the next one may work */
+static int xone_mt76_poll(struct xone_mt76 *mt, u32 offset, u32 mask, u32 val)
 {
-	int i;
+	unsigned long end = jiffies + XONE_MT_POLL_ERR_TIMEOUT;
+	int i, err;
 	u32 reg;
 
 	for (i = 0; i < XONE_MT_POLL_RETRIES; i++) {
-		reg = xone_mt76_read_register(mt, offset);
-		if ((reg & mask) == val)
-			return true;
+		err = xone_mt76_read_register(mt, offset, &reg);
+		if (!err && (reg & mask) == val)
+			return 0;
+
+		if (err == -ENODEV || (err && time_after(jiffies, end)))
+			return err;
 
 		usleep_range(10000, 20000);
 	}
 
-	return false;
+	return err ? err : -ETIMEDOUT;
 }
 
 static int xone_mt76_read_efuse(struct xone_mt76 *mt, u16 addr,
 				void *data, int len)
 {
 	u32 ctrl, offset, val;
-	int i, remaining;
+	int i, err, remaining;
 
-	ctrl = xone_mt76_read_register(mt, MT_EFUSE_CTRL);
+	err = xone_mt76_read_register(mt, MT_EFUSE_CTRL, &ctrl);
+	if (err)
+		return err;
+
 	ctrl &= ~(MT_EFUSE_CTRL_AIN | MT_EFUSE_CTRL_MODE);
 	ctrl |= MT_EFUSE_CTRL_KICK;
 	ctrl |= FIELD_PREP(MT_EFUSE_CTRL_AIN, addr & ~0x0f);
 	ctrl |= FIELD_PREP(MT_EFUSE_CTRL_MODE, MT_EE_READ);
-	xone_mt76_write_register(mt, MT_EFUSE_CTRL, ctrl);
 
-	if (!xone_mt76_poll(mt, MT_EFUSE_CTRL, MT_EFUSE_CTRL_KICK, 0))
-		return -ETIMEDOUT;
+	err = xone_mt76_write_register(mt, MT_EFUSE_CTRL, ctrl);
+	if (err)
+		return err;
+
+	err = xone_mt76_poll(mt, MT_EFUSE_CTRL, MT_EFUSE_CTRL_KICK, 0);
+	if (err)
+		return err;
 
 	for (i = 0; i < len; i += sizeof(u32)) {
 		/* block data offset (multiple of 32 bits) */
 		offset = (addr & GENMASK(3, 2)) + i;
-		val = xone_mt76_read_register(mt, MT_EFUSE_DATA_BASE + offset);
+		err = xone_mt76_read_register(mt, MT_EFUSE_DATA_BASE + offset,
+					      &val);
+		if (err)
+			return err;
+
 		remaining = min_t(int, len - i, sizeof(u32));
 
 		memcpy(data + i, &val, remaining);
@@ -534,9 +543,10 @@ static int xone_mt76_send_firmware_part(struct xone_mt76 *mt, u32 offset,
 			return err;
 
 		complete = 0xc0000000 | (chunk_len << 16);
-		if (!xone_mt76_poll(mt, MT_FCE_DMA_LEN | MT_VEND_TYPE_CFG,
-				    0xffffffff, complete))
-			return -ETIMEDOUT;
+		err = xone_mt76_poll(mt, MT_FCE_DMA_LEN | MT_VEND_TYPE_CFG,
+				     0xffffffff, complete);
+		if (err)
+			return err;
 	}
 
 	return 0;
@@ -604,8 +614,8 @@ static int xone_mt76_reset_firmware(struct xone_mt76 *mt)
 	 * read must not count as cleared.
 	 */
 	for (i = 0; i < XONE_MT_POLL_RETRIES; i++) {
-		err = __xone_mt76_read_register(mt, MT_FCE_DMA_ADDR |
-						    MT_VEND_TYPE_CFG, &val);
+		err = xone_mt76_read_register(mt, MT_FCE_DMA_ADDR |
+						  MT_VEND_TYPE_CFG, &val);
 		if (err)
 			return err;
 
@@ -690,6 +700,7 @@ static void xone_mt76_quiesce(struct xone_mt76 *mt)
 static int xone_mt76_wait_keepalive(struct xone_mt76 *mt, unsigned int ms)
 {
 	unsigned long end = jiffies + msecs_to_jiffies(ms);
+	u32 val;
 
 	for (;;) {
 		if (READ_ONCE(mt->udev->state) == USB_STATE_NOTATTACHED)
@@ -698,7 +709,8 @@ static int xone_mt76_wait_keepalive(struct xone_mt76 *mt, unsigned int ms)
 		if (time_after_eq(jiffies, end))
 			return 0;
 
-		xone_mt76_read_register(mt, MT_FCE_DMA_ADDR | MT_VEND_TYPE_CFG);
+		xone_mt76_read_register(mt, MT_FCE_DMA_ADDR |
+					    MT_VEND_TYPE_CFG, &val);
 		usleep_range(10000, 20000);
 	}
 }
@@ -708,7 +720,12 @@ int xone_mt76_load_firmware(struct xone_mt76 *mt, const struct firmware *fw)
 	u32 val;
 	int err;
 
-	if (xone_mt76_read_register(mt, MT_FCE_DMA_ADDR | MT_VEND_TYPE_CFG)) {
+	err = xone_mt76_read_register(mt, MT_FCE_DMA_ADDR | MT_VEND_TYPE_CFG,
+				      &val);
+	if (err)
+		return err;
+
+	if (val) {
 		dev_dbg(mt->dev, "%s: resetting firmware...\n", __func__);
 		xone_mt76_quiesce(mt);
 		err = xone_mt76_reset_firmware(mt);
@@ -734,9 +751,15 @@ int xone_mt76_load_firmware(struct xone_mt76 *mt, const struct firmware *fw)
 	 * so cold-boot firmware startup leaves the RF in the same state as
 	 * a warm reset.
 	 */
-	val = xone_mt76_read_register(mt, XONE_MT_RF_PATCH | MT_VEND_TYPE_CFG);
-	xone_mt76_write_register(mt, XONE_MT_RF_PATCH | MT_VEND_TYPE_CFG,
-				 val & ~BIT(19));
+	err = xone_mt76_read_register(mt, XONE_MT_RF_PATCH | MT_VEND_TYPE_CFG,
+				      &val);
+	if (err)
+		return err;
+
+	err = xone_mt76_write_register(mt, XONE_MT_RF_PATCH | MT_VEND_TYPE_CFG,
+				       val & ~BIT(19));
+	if (err)
+		return err;
 
 	err = xone_mt76_load_ivb(mt);
 	if (err)
@@ -758,10 +781,8 @@ int xone_mt76_load_firmware(struct xone_mt76 *mt, const struct firmware *fw)
 	if (err)
 		return err;
 
-	if (!xone_mt76_poll(mt, MT_FCE_DMA_ADDR | MT_VEND_TYPE_CFG, 0x01, 0x01))
-		err = -ETIMEDOUT;
-
-	return err;
+	return xone_mt76_poll(mt, MT_FCE_DMA_ADDR | MT_VEND_TYPE_CFG,
+			      0x01, 0x01);
 }
 
 static const struct xone_mt76_channel
@@ -1032,7 +1053,11 @@ static int xone_mt76_calibrate_crystal(struct xone_mt76 *mt)
 	}
 
 	val = (val & GENMASK(6, 0)) + offset;
-	ctrl = xone_mt76_read_register(mt, MT_XO_CTRL5 | MT_VEND_TYPE_CFG);
+	err = xone_mt76_read_register(mt, MT_XO_CTRL5 | MT_VEND_TYPE_CFG,
+				      &ctrl);
+	if (err)
+		return err;
+
 	err = xone_mt76_write_register(mt, MT_XO_CTRL5 | MT_VEND_TYPE_CFG,
 				       (ctrl & ~MT_XO_CTRL5_C2_VAL) |
 				       (val << 8));

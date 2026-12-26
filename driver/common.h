@@ -8,6 +8,7 @@
 #include <linux/power_supply.h>
 #include <linux/leds.h>
 #include <linux/input.h>
+#include <linux/spinlock.h>
 
 #include "../bus/bus.h"
 
@@ -24,6 +25,8 @@ struct gip_led {
 	struct led_classdev dev;
 
 	struct gip_client *client;
+	/* protects mode, and keeps it the same as the last one sent */
+	spinlock_t lock;
 	enum gip_led_mode mode;
 };
 

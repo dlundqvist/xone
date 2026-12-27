@@ -331,7 +331,8 @@ static int gip_init_chunk_buffer(struct gip_client *client,
 				 struct gip_chunk_buffer **buf,
 				 bool is_input)
 {
-	size_t map_offset;
+	size_t size = sizeof(**buf) + hdr->chunk_offset;
+	size_t map_offset = ALIGN(size, sizeof(long));
 
 	/* offset is total length of all chunks */
 	if (hdr->chunk_offset > GIP_CHUNK_BUF_MAX_LENGTH)
@@ -344,14 +345,17 @@ static int gip_init_chunk_buffer(struct gip_client *client,
 		*buf = NULL;
 	}
 
-	map_offset = ALIGN(sizeof(**buf) + hdr->chunk_offset, sizeof(long));
-	*buf = kzalloc(map_offset +
-		       BITS_TO_LONGS(hdr->chunk_offset) * sizeof(long),
-		       GFP_ATOMIC);
+	/* only what is received has to be tracked */
+	if (is_input)
+		size = map_offset +
+		       BITS_TO_LONGS(hdr->chunk_offset) * sizeof(long);
+
+	*buf = kzalloc(size, GFP_ATOMIC);
 	if (!*buf)
 		return -ENOMEM;
 
-	(*buf)->map = (void *)*buf + map_offset;
+	if (is_input)
+		(*buf)->map = (void *)*buf + map_offset;
 	(*buf)->header = *hdr;
 	/* clear GIP_OPT_ACKNOWLEDGE and GIP_OPT_CHUNK_START */
 	(*buf)->header.options &= ~(GIP_OPT_ACKNOWLEDGE | GIP_OPT_CHUNK_START);

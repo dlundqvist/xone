@@ -31,8 +31,8 @@ MODULE_PARM_DESC(trigger_rumble, "Also rumble the triggers, depending on how far
 
 /*
  * Various versions of the Elite Series 2 firmware have changed the way paddle
- * states are sent. Paddle support is only reported up to this firmware
- * version.
+ * states are sent. Up to these versions, they're part of the input packet, at
+ * different offsets. Later ones send them in a packet of their own.
  */
 #define GIP_ELITE_SERIES_2_4X_FIRMWARE 0x04FF
 #define GIP_ELITE_SERIES_2_510_FIRMWARE 0x050A

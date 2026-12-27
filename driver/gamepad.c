@@ -73,6 +73,11 @@ static const guid_t gip_gamepad_guid_dli =
 	GUID_INIT(0x87f2e56b, 0xc3bb, 0x49b1,
 		  0x82, 0x65, 0xff, 0xff, 0xf3, 0x77, 0x99, 0xee);
 
+/* the controller doesn't need authentication over USB (MS-GIPUSB, 5.1) */
+static const guid_t gip_gamepad_guid_auth_opt_out =
+	GUID_INIT(0x7a34ce77, 0x7de2, 0x45c6,
+		  0x8c, 0xa4, 0x00, 0x42, 0xc0, 0x8b, 0xd9, 0x4a);
+
 enum gip_gamepad_button {
 	GIP_GP_BTN_MENU = BIT(2),
 	GIP_GP_BTN_VIEW = BIT(3),
@@ -536,6 +541,10 @@ static int gip_gamepad_op_authenticate(struct gip_client *client,
 {
 	struct gip_gamepad *gamepad = dev_get_drvdata(&client->dev);
 
+	/* authentication was skipped */
+	if (!gamepad->auth.client)
+		return 0;
+
 	return gip_auth_process_pkt(&gamepad->auth, data, len);
 }
 
@@ -719,6 +728,13 @@ static void gip_gamepad_remove(struct gip_client *client)
 #endif
 }
 
+/* not over the dongle: it needs the encryption key */
+static bool gip_gamepad_skip_auth(struct gip_client *client)
+{
+	return !client->adapter->ops->set_encryption_key &&
+	       gip_has_interface(client, &gip_gamepad_guid_auth_opt_out);
+}
+
 static int gip_gamepad_probe(struct gip_client *client)
 {
 	struct gip_gamepad *gamepad;
@@ -771,7 +787,10 @@ static int gip_gamepad_probe(struct gip_client *client)
 	 * Last, because the answer is dropped until probe has returned. The
 	 * gamepad doesn't send it again, and disconnects a few seconds later.
 	 */
-	err = gip_auth_start_handshake(&gamepad->auth, client);
+	if (gip_gamepad_skip_auth(client))
+		err = gip_auth_send_complete(client);
+	else
+		err = gip_auth_start_handshake(&gamepad->auth, client);
 	if (err) {
 		gip_gamepad_remove(client);
 		return err;

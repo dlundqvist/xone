@@ -1104,7 +1104,7 @@ static int gip_parse_interfaces(struct gip_client *client,
 
 	for (i = 0; i < intfs->count; i++) {
 		guid = (guid_t *)intfs->data + i;
-		gip_dbg(client, "%s: guid=%pUb\n", __func__, guid);
+		gip_dbg(client, "%s: guid=%pUl\n", __func__, guid);
 	}
 
 	client->interfaces = intfs;

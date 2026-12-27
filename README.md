@@ -112,6 +112,19 @@ Clean all build files
 make clean
 ```
 
+### Protocol tests
+These don't need any hardware: a kernel module sends packets through a virtual
+adapter. A bug can crash the kernel, so use a virtual machine. xone must not be
+loaded.
+```shell
+make -C /lib/modules/$(uname -r)/build M=$PWD XONE_TEST=1 modules
+modinfo -F depends xone_gip.ko | tr , '\n' | xargs -r sudo modprobe -a
+sudo insmod xone_gip.ko
+sudo insmod xone_gip_test.ko
+sudo dmesg | grep xone_gip_test
+```
+The second `insmod` fails if a test fails.
+
 ## Installation
 
 ### Prerequisites

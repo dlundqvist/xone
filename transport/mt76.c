@@ -953,14 +953,18 @@ static int xone_mt76_init_channels(struct xone_mt76 *mt)
 	int err;
 
 	/* enable promiscuous mode */
-	xone_mt76_write_register(mt, MT_RX_FILTR_CFG, 0x014f13);
+	err = xone_mt76_write_register(mt, MT_RX_FILTR_CFG, 0x014f13);
+	if (err)
+		return err;
 
 	err = xone_mt76_evaluate_channels(mt);
 	if (err)
 		return err;
 
 	/* disable promiscuous mode */
-	xone_mt76_write_register(mt, MT_RX_FILTR_CFG, 0x017f17);
+	err = xone_mt76_write_register(mt, MT_RX_FILTR_CFG, 0x017f17);
+	if (err)
+		return err;
 
 	dev_dbg(mt->dev, "%s: channel=%u\n", __func__, mt->channel->index);
 
@@ -1157,77 +1161,89 @@ static int xone_mt76_calibrate_radio(struct xone_mt76 *mt)
 					MT_MAC_SYS_CTRL_ENABLE_TX);
 }
 
-static void xone_mt76_init_registers(struct xone_mt76 *mt)
+static int xone_mt76_init_registers(struct xone_mt76 *mt)
 {
-	xone_mt76_write_register(mt, MT_MAC_SYS_CTRL,
-				 MT_MAC_SYS_CTRL_RESET_BBP |
-				 MT_MAC_SYS_CTRL_RESET_CSR);
-	xone_mt76_write_register(mt, MT_USB_DMA_CFG, 0);
-	xone_mt76_write_register(mt, MT_MAC_SYS_CTRL, 0);
-	xone_mt76_write_register(mt, MT_PWR_PIN_CFG, 0);
-	xone_mt76_write_register(mt, MT_LDO_CTRL_1, 0x6b006464);
-	xone_mt76_write_register(mt, MT_WPDMA_GLO_CFG, 0x70);
-	xone_mt76_write_register(mt, MT_WMM_AIFSN, 0x2273);
-	xone_mt76_write_register(mt, MT_WMM_CWMIN, 0x2344);
-	xone_mt76_write_register(mt, MT_WMM_CWMAX, 0x34aa);
-	xone_mt76_write_register(mt, MT_FCE_DMA_ADDR, 0x041200);
-	xone_mt76_write_register(mt, MT_TSO_CTRL, 0);
-	xone_mt76_write_register(mt, MT_PBF_SYS_CTRL, 0x080c00);
-	xone_mt76_write_register(mt, MT_PBF_TX_MAX_PCNT, 0x1fbf1f1f);
-	xone_mt76_write_register(mt, MT_FCE_PSE_CTRL, 0x01);
-	xone_mt76_write_register(mt, MT_MAC_SYS_CTRL,
-				 MT_MAC_SYS_CTRL_ENABLE_RX |
-				 MT_MAC_SYS_CTRL_ENABLE_TX);
-	xone_mt76_write_register(mt, MT_AUTO_RSP_CFG, 0x13);
-	xone_mt76_write_register(mt, MT_MAX_LEN_CFG, 0x3e3fff);
-	xone_mt76_write_register(mt, MT_AMPDU_MAX_LEN_20M1S, 0xfffc9855);
-	xone_mt76_write_register(mt, MT_AMPDU_MAX_LEN_20M2S, 0xff);
-	xone_mt76_write_register(mt, MT_BKOFF_SLOT_CFG, 0x0109);
-	xone_mt76_write_register(mt, MT_PWR_PIN_CFG, 0);
-	xone_mt76_write_register(mt, MT_EDCA_CFG_AC(0), 0x064320);
-	xone_mt76_write_register(mt, MT_EDCA_CFG_AC(1), 0x0a4700);
-	xone_mt76_write_register(mt, MT_EDCA_CFG_AC(2), 0x043238);
-	xone_mt76_write_register(mt, MT_EDCA_CFG_AC(3), 0x03212f);
-	xone_mt76_write_register(mt, MT_TX_PIN_CFG, 0x150f0f);
-	xone_mt76_write_register(mt, MT_TX_SW_CFG0, 0x101001);
-	xone_mt76_write_register(mt, MT_TX_SW_CFG1, 0x010000);
-	xone_mt76_write_register(mt, MT_TXOP_CTRL_CFG, 0x10583f);
-	xone_mt76_write_register(mt, MT_TX_TIMEOUT_CFG, 0x0a0f90);
-	xone_mt76_write_register(mt, MT_TX_RETRY_CFG, 0x47d01f0f);
-	xone_mt76_write_register(mt, MT_CCK_PROT_CFG, 0x03f40003);
-	xone_mt76_write_register(mt, MT_OFDM_PROT_CFG, 0x03f40003);
-	xone_mt76_write_register(mt, MT_MM20_PROT_CFG, 0x01742004);
-	xone_mt76_write_register(mt, MT_GF20_PROT_CFG, 0x01742004);
-	xone_mt76_write_register(mt, MT_GF40_PROT_CFG, 0x03f42084);
-	xone_mt76_write_register(mt, MT_EXP_ACK_TIME, 0x2c00dc);
-	xone_mt76_write_register(mt, MT_TX_ALC_CFG_2, 0x22160a00);
-	xone_mt76_write_register(mt, MT_TX_ALC_CFG_3, 0x22160a76);
-	xone_mt76_write_register(mt, MT_TX_ALC_CFG_0, 0x3f3f1818);
-	xone_mt76_write_register(mt, MT_TX_ALC_CFG_4, 0x0606);
-	xone_mt76_write_register(mt, MT_PIFS_TX_CFG, 0x060fff);
-	xone_mt76_write_register(mt, MT_RX_FILTR_CFG, 0x017f17);
-	xone_mt76_write_register(mt, MT_LEGACY_BASIC_RATE, 0x017f);
-	xone_mt76_write_register(mt, MT_HT_BASIC_RATE, 0x8003);
-	xone_mt76_write_register(mt, MT_PN_PAD_MODE, 0x02);
-	xone_mt76_write_register(mt, MT_TXOP_HLDR_ET, 0x02);
-	xone_mt76_write_register(mt, MT_TX_PROT_CFG6, 0xe3f42004);
-	xone_mt76_write_register(mt, MT_TX_PROT_CFG7, 0xe3f42084);
-	xone_mt76_write_register(mt, MT_TX_PROT_CFG8, 0xe3f42104);
-	xone_mt76_write_register(mt, MT_DACCLK_EN_DLY_CFG, 0);
-	xone_mt76_write_register(mt, MT_RF_PA_MODE_ADJ0, 0xee000000);
-	xone_mt76_write_register(mt, MT_RF_PA_MODE_ADJ1, 0xee000000);
-	xone_mt76_write_register(mt, MT_TX0_RF_GAIN_CORR, 0x0f3c3c3c);
-	xone_mt76_write_register(mt, MT_TX1_RF_GAIN_CORR, 0x0f3c3c3c);
-	xone_mt76_write_register(mt, MT_PBF_CFG, 0x1efebcf5);
-	xone_mt76_write_register(mt, MT_PAUSE_ENABLE_CONTROL1, 0x0a);
-	xone_mt76_write_register(mt, MT_RF_BYPASS_0, 0x7f000000);
-	xone_mt76_write_register(mt, MT_RF_SETTING_0, 0x1a800000);
-	xone_mt76_write_register(mt, MT_XIFS_TIME_CFG, 0x33a40e0a);
-	xone_mt76_write_register(mt, MT_FCE_L2_STUFF, 0x03ff0223);
-	xone_mt76_write_register(mt, MT_TX_RTS_CFG, 0);
-	xone_mt76_write_register(mt, MT_BEACON_TIME_CFG, 0x0640);
-	xone_mt76_write_register(mt, MT_EXT_CCA_CFG, 0xf0e4);
-	xone_mt76_write_register(mt, MT_CH_TIME_CFG, 0x015f);
+	static const struct {
+		u32 addr;
+		u32 val;
+	} regs[] = {
+		{ MT_MAC_SYS_CTRL,
+		  MT_MAC_SYS_CTRL_RESET_BBP | MT_MAC_SYS_CTRL_RESET_CSR },
+		{ MT_USB_DMA_CFG, 0 },
+		{ MT_MAC_SYS_CTRL, 0 },
+		{ MT_PWR_PIN_CFG, 0 },
+		{ MT_LDO_CTRL_1, 0x6b006464 },
+		{ MT_WPDMA_GLO_CFG, 0x70 },
+		{ MT_WMM_AIFSN, 0x2273 },
+		{ MT_WMM_CWMIN, 0x2344 },
+		{ MT_WMM_CWMAX, 0x34aa },
+		{ MT_FCE_DMA_ADDR, 0x041200 },
+		{ MT_TSO_CTRL, 0 },
+		{ MT_PBF_SYS_CTRL, 0x080c00 },
+		{ MT_PBF_TX_MAX_PCNT, 0x1fbf1f1f },
+		{ MT_FCE_PSE_CTRL, 0x01 },
+		{ MT_MAC_SYS_CTRL,
+		  MT_MAC_SYS_CTRL_ENABLE_RX | MT_MAC_SYS_CTRL_ENABLE_TX },
+		{ MT_AUTO_RSP_CFG, 0x13 },
+		{ MT_MAX_LEN_CFG, 0x3e3fff },
+		{ MT_AMPDU_MAX_LEN_20M1S, 0xfffc9855 },
+		{ MT_AMPDU_MAX_LEN_20M2S, 0xff },
+		{ MT_BKOFF_SLOT_CFG, 0x0109 },
+		{ MT_PWR_PIN_CFG, 0 },
+		{ MT_EDCA_CFG_AC(0), 0x064320 },
+		{ MT_EDCA_CFG_AC(1), 0x0a4700 },
+		{ MT_EDCA_CFG_AC(2), 0x043238 },
+		{ MT_EDCA_CFG_AC(3), 0x03212f },
+		{ MT_TX_PIN_CFG, 0x150f0f },
+		{ MT_TX_SW_CFG0, 0x101001 },
+		{ MT_TX_SW_CFG1, 0x010000 },
+		{ MT_TXOP_CTRL_CFG, 0x10583f },
+		{ MT_TX_TIMEOUT_CFG, 0x0a0f90 },
+		{ MT_TX_RETRY_CFG, 0x47d01f0f },
+		{ MT_CCK_PROT_CFG, 0x03f40003 },
+		{ MT_OFDM_PROT_CFG, 0x03f40003 },
+		{ MT_MM20_PROT_CFG, 0x01742004 },
+		{ MT_GF20_PROT_CFG, 0x01742004 },
+		{ MT_GF40_PROT_CFG, 0x03f42084 },
+		{ MT_EXP_ACK_TIME, 0x2c00dc },
+		{ MT_TX_ALC_CFG_2, 0x22160a00 },
+		{ MT_TX_ALC_CFG_3, 0x22160a76 },
+		{ MT_TX_ALC_CFG_0, 0x3f3f1818 },
+		{ MT_TX_ALC_CFG_4, 0x0606 },
+		{ MT_PIFS_TX_CFG, 0x060fff },
+		{ MT_RX_FILTR_CFG, 0x017f17 },
+		{ MT_LEGACY_BASIC_RATE, 0x017f },
+		{ MT_HT_BASIC_RATE, 0x8003 },
+		{ MT_PN_PAD_MODE, 0x02 },
+		{ MT_TXOP_HLDR_ET, 0x02 },
+		{ MT_TX_PROT_CFG6, 0xe3f42004 },
+		{ MT_TX_PROT_CFG7, 0xe3f42084 },
+		{ MT_TX_PROT_CFG8, 0xe3f42104 },
+		{ MT_DACCLK_EN_DLY_CFG, 0 },
+		{ MT_RF_PA_MODE_ADJ0, 0xee000000 },
+		{ MT_RF_PA_MODE_ADJ1, 0xee000000 },
+		{ MT_TX0_RF_GAIN_CORR, 0x0f3c3c3c },
+		{ MT_TX1_RF_GAIN_CORR, 0x0f3c3c3c },
+		{ MT_PBF_CFG, 0x1efebcf5 },
+		{ MT_PAUSE_ENABLE_CONTROL1, 0x0a },
+		{ MT_RF_BYPASS_0, 0x7f000000 },
+		{ MT_RF_SETTING_0, 0x1a800000 },
+		{ MT_XIFS_TIME_CFG, 0x33a40e0a },
+		{ MT_FCE_L2_STUFF, 0x03ff0223 },
+		{ MT_TX_RTS_CFG, 0 },
+		{ MT_BEACON_TIME_CFG, 0x0640 },
+		{ MT_EXT_CCA_CFG, 0xf0e4 },
+		{ MT_CH_TIME_CFG, 0x015f },
+	};
+	int i, err;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		err = xone_mt76_write_register(mt, regs[i].addr, regs[i].val);
+		if (err)
+			return err;
+	}
+
+	return 0;
 }
 
 static u16 xone_mt76_get_chip_id(struct xone_mt76 *mt)
@@ -1325,7 +1341,9 @@ static int __xone_mt76_init_radio(struct xone_mt76 *mt)
 	if (err)
 		return err;
 
-	xone_mt76_init_registers(mt);
+	err = xone_mt76_init_registers(mt);
+	if (err)
+		return err;
 
 	err = xone_mt76_clear_keys(mt);
 	if (err)

@@ -37,3 +37,95 @@ jobs:
           make -C "$KDIR" M="$PWD" clean
           make -C "$KDIR" M="$PWD" XONE_WIRED=0 modules
           test ! -e xone_wired.ko
+
+  kernels:
+    name: 'Build (${{ matrix.name }})'
+    runs-on: 'ubuntu-24.04'
+    container: '${{ matrix.image }}'
+    # new kernels can break the build at any time
+    continue-on-error: ${{ matrix.unstable || false }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: 'Linux 6.5'
+            image: 'ubuntu:22.04'
+            install: 'apt-get update && apt-get install -y build-essential gcc-12 linux-headers-6.5.0-45-generic'
+            kdir: '/usr/src/linux-headers-*-generic'
+          - name: 'Debian stable'
+            image: 'debian:stable'
+            install: 'apt-get update && apt-get install -y build-essential linux-headers-amd64'
+            kdir: '/usr/src/linux-headers-*-amd64'
+          - name: 'Fedora'
+            image: 'fedora:latest'
+            install: 'dnf install -y gcc make kernel-devel'
+            kdir: '/usr/src/kernels/*'
+          - name: 'Arch Linux'
+            image: 'archlinux:latest'
+            install: 'pacman -Syu --noconfirm base-devel linux-headers'
+            kdir: '/usr/lib/modules/*/build'
+          - name: 'Fedora Rawhide'
+            image: 'fedora:rawhide'
+            install: 'dnf install -y gcc make kernel-devel'
+            kdir: '/usr/src/kernels/*'
+            unstable: true
+    steps:
+      - name: 'Install kernel headers'
+        run: '${{ matrix.install }}'
+
+      - name: 'Checkout'
+        uses: 'actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0' # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: 'Build'
+        run: |
+          KDIR="$(ls -d ${{ matrix.kdir }} | sort -V | tail -n1)"
+          echo "Building against $KDIR"
+          make -C "$KDIR" M="$PWD" XONE_TEST=1 modules
+          test -s xone_gip_test.ko
+          make -C "$KDIR" M="$PWD" clean
+          make -C "$KDIR" M="$PWD" modules
+          test -s xone_dongle.ko
+          test -s xone_wired.ko
+
+  scripts:
+    name: 'Check scripts'
+    runs-on: 'ubuntu-24.04'
+    steps:
+      - name: 'Checkout'
+        uses: 'actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0' # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: 'Run shellcheck'
+        run: git ls-files -z '*.sh' | xargs -0 shellcheck
+
+  protocol:
+    name: 'Protocol tests'
+    runs-on: 'ubuntu-24.04'
+    steps:
+      - name: 'Install headers of the running kernel'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y "linux-headers-$(uname -r)"
+
+      - name: 'Checkout'
+        uses: 'actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0' # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: 'Build'
+        run: make -C "/lib/modules/$(uname -r)/build" M="$PWD" XONE_TEST=1 modules
+
+      - name: 'Run'
+        run: |
+          modinfo -F depends xone_gip.ko | tr ',' '\n' | xargs -r sudo modprobe -a
+          sudo dmesg --clear
+          sudo insmod xone_gip.ko
+          sudo insmod xone_gip_test.ko || failed=1
+          sudo dmesg > log
+          cat log
+          test -z "${failed:-}"
+          # the kernel can complain although all tests pass
+          ! grep -E 'BUG:|WARNING:|Oops|Call Trace' log

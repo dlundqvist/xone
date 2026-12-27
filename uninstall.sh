@@ -3,7 +3,7 @@
 set -eu
 
 get_version() {
-    echo $(dkms status | grep xone | head -n 1 | tr -s ',:/' ' ' | cut -d ' ' -f 2)
+    dkms status | grep xone | head -n 1 | tr -s ',:/' ' ' | cut -d ' ' -f 2
 }
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -15,7 +15,8 @@ modules=$(lsmod | grep '^xone_' | cut -d ' ' -f 1 | tr '\n' ' ')
 if [ -n "$modules" ]; then
     echo "Unloading modules: $modules..."
     # shellcheck disable=SC2086
-    modprobe -r -a $modules || true
+    modprobe -r -a $modules ||
+        echo 'Could not unload all modules. A reboot may be required.' >&2
 fi
 
 version=$(get_version)

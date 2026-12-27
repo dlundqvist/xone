@@ -70,7 +70,7 @@ Always update your Xbox devices to the latest firmware version!
 
 ## Releases
 
-[![Packaging status](https://repology.org/badge/vertical-allrepos/xone.svg)](https://repology.org/project/xone/versions)
+[![Packaging status](https://repology.org/badge/vertical-allrepos/xone.svg?exclude_unsupported=1)](https://repology.org/project/xone/versions)
 
 Feel free to package `xone` for any Linux distribution or hardware you like.
 Any issues regarding the packaging should be reported to the respective maintainers.

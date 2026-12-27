@@ -605,8 +605,6 @@ static int gip_gamepad_op_input(struct gip_client *client, void *data, u32 len)
 	if (len < sizeof(*pkt))
 		return -EINVAL;
 
-	gip_gamepad_move_triggers(&gamepad->rumble, pkt);
-
 	buttons = le16_to_cpu(pkt->buttons);
 
 	/* share button byte is always at fixed offset from end of packet */
@@ -620,6 +618,8 @@ static int gip_gamepad_op_input(struct gip_client *client, void *data, u32 len)
 		share = ((u8 *)data)[len - share_offset];
 		input_report_key(dev, KEY_RECORD, share);
 	}
+
+	gip_gamepad_move_triggers(&gamepad->rumble, pkt);
 
 	input_report_key(dev, BTN_START, buttons & GIP_GP_BTN_MENU);
 	input_report_key(dev, BTN_SELECT, buttons & GIP_GP_BTN_VIEW);

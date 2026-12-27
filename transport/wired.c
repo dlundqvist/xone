@@ -3,8 +3,10 @@
  * Copyright (C) 2021 Severin von Wnuck-Lipinski <severinvonw@outlook.de>
  */
 
+#include <linux/hash.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/stringhash.h>
 #include <linux/usb.h>
 
 #include "../bus/bus.h"
@@ -17,6 +19,12 @@
 #define XONE_WIRED_NUM_AUDIO_PKTS 8
 
 #define XONE_WIRED_LEN_DATA_PKT 64
+
+#define XONE_WIRED_ANNOUNCE_TIMEOUT msecs_to_jiffies(2000)
+#define XONE_WIRED_RESTART_TIMEOUT 500 /* ms */
+#define XONE_WIRED_RESTART_WINDOW msecs_to_jiffies(10000)
+#define XONE_WIRED_MAX_RESTARTS 3
+#define XONE_WIRED_RESTARTS_BITS 8
 
 #define XONE_WIRED_VENDOR(vendor) \
 	.match_flags = USB_DEVICE_ID_MATCH_VENDOR | \
@@ -45,7 +53,15 @@ struct xone_wired {
 	} data_port, audio_port;
 
 	struct gip_adapter *adapter;
+	struct delayed_work restart_work;
+	u64 restarted; /* 0 = never */
 };
+
+/*
+ * Restarts in a row on each USB port, by the hash of its name. A controller
+ * that restarts enumerates again, so this can't be kept in struct xone_wired.
+ */
+static atomic_t xone_wired_restarts[1 << XONE_WIRED_RESTARTS_BITS];
 
 static void xone_wired_complete_data_in(struct urb *urb)
 {
@@ -482,6 +498,61 @@ static int xone_wired_init_audio_port(struct xone_wired *wired)
 	return 0;
 }
 
+static atomic_t *xone_wired_port_restarts(struct xone_wired *wired)
+{
+	const char *name = dev_name(&wired->udev->dev);
+	u32 hash = full_name_hash(NULL, name, strlen(name));
+
+	/* the low bits can be the same for all ports of a hub */
+	return &xone_wired_restarts[hash_32(hash, XONE_WIRED_RESTARTS_BITS)];
+}
+
+/*
+ * The Xbox Series controller this was tested with doesn't announce itself again
+ * if it stays on while the driver is gone, such as when the module is reloaded
+ * or a suspend fails halfway, so restart it. When it was off, it ignored this,
+ * and still announced itself once it was turned on.
+ */
+static void xone_wired_restart_controller(struct work_struct *work)
+{
+	static const u8 pkt[] = {
+		0x05, /* GIP_CMD_POWER */
+		0x20, /* GIP_OPT_INTERNAL */
+		0x01, /* sequence */
+		0x01, /* length */
+		GIP_PWR_RESET,
+	};
+	struct xone_wired *wired = container_of(to_delayed_work(work),
+						typeof(*wired), restart_work);
+	struct xone_wired_port *port = &wired->data_port;
+	unsigned int pipe;
+	u8 *buf;
+	int err;
+
+	if (READ_ONCE(wired->adapter->announced))
+		return;
+
+	/* it may just be slow, don't restart it forever */
+	if (atomic_read(xone_wired_port_restarts(wired)) >=
+	    XONE_WIRED_MAX_RESTARTS)
+		return;
+
+	buf = kmemdup(pkt, sizeof(pkt), GFP_KERNEL);
+	if (!buf)
+		return;
+
+	dev_dbg(port->dev, "%s: no announcement\n", __func__);
+
+	wired->restarted = get_jiffies_64();
+	pipe = usb_sndintpipe(wired->udev, port->ep_out->bEndpointAddress);
+	err = usb_interrupt_msg(wired->udev, pipe, buf, sizeof(pkt), NULL,
+				XONE_WIRED_RESTART_TIMEOUT);
+	if (err)
+		dev_dbg(port->dev, "%s: send failed: %d\n", __func__, err);
+
+	kfree(buf);
+}
+
 static int xone_wired_probe(struct usb_interface *intf,
 			    const struct usb_device_id *id)
 {
@@ -493,6 +564,7 @@ static int xone_wired_probe(struct usb_interface *intf,
 		return -ENOMEM;
 
 	wired->udev = interface_to_usbdev(intf);
+	INIT_DELAYED_WORK(&wired->restart_work, xone_wired_restart_controller);
 
 	/* newer devices require a reset after system sleep */
 	/* GameSir dongles re-enumerate on reset, which makes probing loop forever */
@@ -529,6 +601,12 @@ static int xone_wired_probe(struct usb_interface *intf,
 	/* enable USB remote wakeup */
 	device_wakeup_enable(&wired->udev->dev);
 
+	/* only known to be needed, and to work, with this controller */
+	if (le16_to_cpu(wired->udev->descriptor.idVendor) == 0x045e &&
+	    le16_to_cpu(wired->udev->descriptor.idProduct) == 0x0b12)
+		schedule_delayed_work(&wired->restart_work,
+				      XONE_WIRED_ANNOUNCE_TIMEOUT);
+
 	return 0;
 
 err_free_urbs:
@@ -548,8 +626,18 @@ static void xone_wired_disconnect(struct usb_interface *intf)
 	if (!wired)
 		return;
 
+	cancel_delayed_work_sync(&wired->restart_work);
+
 	usb_kill_urb(wired->data_port.urb_in);
 	usb_kill_urb(wired->audio_port.urb_in);
+
+	/* if it was just restarted, that's most likely why it went away */
+	if (wired->restarted &&
+	    time_before64(get_jiffies_64(),
+			  wired->restarted + XONE_WIRED_RESTART_WINDOW))
+		atomic_inc(xone_wired_port_restarts(wired));
+	else
+		atomic_set(xone_wired_port_restarts(wired), 0);
 
 	/* also disables the audio interface */
 	gip_destroy_adapter(wired->adapter);

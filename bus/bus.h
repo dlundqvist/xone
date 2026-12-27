@@ -59,6 +59,9 @@ struct gip_adapter {
 
 	u8 data_sequence;
 	u8 audio_sequence;
+
+	/* the main device (client 0) has announced itself */
+	bool announced;
 };
 
 struct gip_client {

@@ -1252,6 +1252,9 @@ static int gip_handle_pkt_announce(struct gip_client *client,
 	if (len != sizeof(*pkt))
 		return -EINVAL;
 
+	if (!client->id)
+		WRITE_ONCE(client->adapter->announced, true);
+
 	if (!hw->vendor && !hw->product && !hw->version) {
 		hw->vendor = le16_to_cpu(pkt->vendor_id);
 		hw->product = le16_to_cpu(pkt->product_id);

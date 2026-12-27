@@ -158,7 +158,7 @@ typedef enum PaddleCapability {
 struct gip_gamepad_rumble {
 	/* serializes access to rumble packet */
 	spinlock_t lock;
-	unsigned long last;
+	u64 last;
 	struct timer_list timer;
 	struct gip_gamepad_pkt_rumble pkt;
 
@@ -293,6 +293,17 @@ static bool gip_gamepad_update_trigger_rumble(struct gip_gamepad_rumble *rumble)
 	return changed;
 }
 
+/* send the packet once delay has passed since the last one */
+static void gip_gamepad_start_rumble(struct gip_gamepad_rumble *rumble,
+				     unsigned long delay)
+{
+	u64 now = get_jiffies_64();
+	u64 due = rumble->last + delay;
+
+	mod_timer(&rumble->timer,
+		  jiffies + (time_before64(now, due) ? due - now : 0));
+}
+
 static void gip_gamepad_send_rumble(struct timer_list *timer)
 {
 	struct gip_gamepad_rumble *rumble =
@@ -312,21 +323,22 @@ static void gip_gamepad_send_rumble(struct timer_list *timer)
 		goto out_unlock;
 
 	/* started again while the last packet was about to be sent */
-	if (time_before(jiffies, rumble->last + GIP_GP_RUMBLE_DELAY)) {
-		mod_timer(&rumble->timer, rumble->last + GIP_GP_RUMBLE_DELAY);
+	if (time_before64(get_jiffies_64(),
+			  rumble->last + GIP_GP_RUMBLE_DELAY)) {
+		gip_gamepad_start_rumble(rumble, GIP_GP_RUMBLE_DELAY);
 		goto out_unlock;
 	}
 
 	gip_gamepad_update_trigger_rumble(rumble);
 	err = gip_send_rumble(gamepad->client, &rumble->pkt,
 			      sizeof(rumble->pkt));
-	rumble->last = jiffies;
+	rumble->last = get_jiffies_64();
 
 	/* no free transfer or memory: without this, a motor could stay on */
 	if ((err == -ENOSPC || err == -ENOMEM) &&
 	    rumble->retries < GIP_GP_RUMBLE_RETRIES) {
 		rumble->retries++;
-		mod_timer(&rumble->timer, rumble->last + GIP_GP_RUMBLE_DELAY);
+		gip_gamepad_start_rumble(rumble, GIP_GP_RUMBLE_DELAY);
 	} else {
 		rumble->retries = 0;
 	}
@@ -357,7 +369,7 @@ static int gip_gamepad_queue_rumble(struct input_dev *dev, void *data,
 	 * for a trigger, which waits longer.
 	 */
 	if (!rumble->stopped)
-		mod_timer(&rumble->timer, rumble->last + GIP_GP_RUMBLE_DELAY);
+		gip_gamepad_start_rumble(rumble, GIP_GP_RUMBLE_DELAY);
 
 	spin_unlock_irqrestore(&rumble->lock, flags);
 
@@ -383,8 +395,8 @@ static void gip_gamepad_move_triggers(struct gip_gamepad_rumble *rumble,
 	if (gip_gamepad_update_trigger_rumble(rumble)) {
 		rumble->retries = 0;
 		if (!rumble->stopped && !timer_pending(&rumble->timer))
-			mod_timer(&rumble->timer,
-				  rumble->last + GIP_GP_RUMBLE_TRIGGER_DELAY);
+			gip_gamepad_start_rumble(rumble,
+						 GIP_GP_RUMBLE_TRIGGER_DELAY);
 	}
 
 	spin_unlock_irqrestore(&rumble->lock, flags);
@@ -405,7 +417,7 @@ static int gip_gamepad_init_rumble(struct gip_gamepad *gamepad)
 	rumble->pkt.repeat = 0xeb;
 	rumble->parent = gamepad;
 	gip_send_rumble(gamepad->client, &rumble->pkt, sizeof(rumble->pkt));
-	rumble->last = jiffies;
+	rumble->last = get_jiffies_64();
 
 	// Return if rumble is disabled.
 	if (disable_rumble) {

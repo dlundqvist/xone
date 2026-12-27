@@ -57,7 +57,7 @@ function download_firmware() {
 
     echo -n " Checking sha256..."
     echo "$4" "$3" | sha256sum -c --quiet
-    mv "$3" $dest_file
+    mv "$3" "$dest_file"
     rm driver.cab
 
     echo -e " Done!"

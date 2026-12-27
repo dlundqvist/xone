@@ -18,8 +18,8 @@
 > Test reports are welcome!
 
 > [!NOTE]
-> The original project is in maintenance mode, please refer to this one for updates and issues.
-> 
+> The [original project](https://github.com/medusalix/xone) is in maintenance mode, please refer to this one for updates and issues.
+>
 > Huge thanks to medusalix for all the work and creating this driver!
 
 ## Compatibility
@@ -36,14 +36,16 @@ all wired controllers.
 ## Important notes
 
 This driver is still in active development. Use at your own risk!
-If you are running `xow` upgrading to `xone` is *highly recommended*!
+If you are running `xow`, upgrading to `xone` is *highly recommended*! Uninstall `xow` first.
 Always update your Xbox devices to the latest firmware version!
-**Any feedback including bug reports, suggestions or ideas is [*greatly appreciated*](https://discord.gg/J7kgN5Wm).**
+**Any feedback including bug reports, suggestions or ideas is [*greatly appreciated*](https://discord.gg/T3dSC3ReuS).**
 
 ## Features
 
 - [x] Input and force feedback (rumble)
 - [x] Rumble can be turned off globally (`disable_rumble`)
+- [x] Trigger rumble that follows the main motors (`trigger_rumble`, off by default)
+- [x] Powering off idle gamepads (`idle_timeout`, off by default)
 - [x] Battery reporting (`UPower` integration)
 - [x] LED control (using `/sys/class/leds`)
 - [x] Audio capture/playback (through `ALSA`)
@@ -81,6 +83,7 @@ Any issues regarding the packaging should be reported to the respective maintain
 
 - Linux 6.5+
 - Linux headers
+- make and a C compiler
 
 ### Automagically
 Build the driver with debug flags, load modules, cleanup working directory
@@ -130,6 +133,7 @@ The second `insmod` fails if a test fails.
 ### Prerequisites
 
 - Linux (kernel 6.5+ and headers)
+- git, make and a C compiler
 - DKMS
 - curl (for firmware download)
 - bsdtar (for firmware extraction)
@@ -152,9 +156,10 @@ cd xone
 sudo make install
 ```
 
-**NOTE:** You can use the `install-debug` target to enable debug logging, or `install-dongle` (`./install.sh --dongle-only`) to skip `xone_wired` and leave the in-tree `xpad` driver enabled.
+This also downloads the firmware for the wireless dongle. Use `install-debug` instead of `install` to enable debug
+logging, or `install-dongle` to skip `xone_wired` and leave the in-tree `xpad` driver in charge of all wired controllers.
 
-4. Download the firmware for the wireless dongle (optional, makefile automatically installs firmware):
+4. Only if you ran `install.sh` directly instead of using `make`, download the firmware for the wireless dongle:
 
 ```
 sudo install/firmware.sh
@@ -162,14 +167,11 @@ sudo install/firmware.sh
 > [!NOTE]
 > The `--skip-disclaimer` flag might be useful for scripting purposes.
 
-> [!TIP]
-> The `xone-dongle.fw_override=0x0000` module paramter can be used to load a different firmware file than the one selected automatically by the driver. The value is the USB PID contained in the fw file eg. `xone_dongle_02fe.bin`
-
 5. Plug in your Xbox devices.
 
 ### Updating
 
-Just run the install script again after pulling the newset changes from the repository.
+Just install it again after pulling the newest changes from the repository.
 
 ```
 git pull
@@ -178,7 +180,15 @@ sudo make install
 
 If you installed in dongle-only mode, run `sudo make install-dongle` instead of `sudo make install`.
 
-Reboot is highly suggested
+Reboot after updating.
+
+### Uninstalling
+
+```
+sudo make remove
+```
+
+This also removes the firmware for the wireless dongle. If you installed a package, use your package manager instead.
 
 ### Steam Deck/SteamOS
 #### Automatic install
@@ -189,7 +199,7 @@ passwd deck
 ```
 Run installation script
 ```bash
-sudo sh -c "$(curl -fsSL https://raw.githubusercontent.com/dlundqvist/xone/master/install/steam-deck-install.sh)"
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/dlundqvist/xone/master/install/steam-deck-install.sh)"
 ```
 #### Uninstall:
 ```bash
@@ -218,8 +228,8 @@ build with `XONE_WIRED=0` and use `install/modprobe-dongle.conf`). That omits `x
 
 ## Wireless pairing
 
-Xbox devices have to be paired to the wireless dongle. They will not automatically connect to the dongle if they have
-been previously plugged into a USB port or used via Bluetooth.
+Xbox devices have to be paired to the wireless dongle. They may have to be paired again if they were used with something
+else in the meantime, such as a console or Bluetooth.
 
 Instructions for pairing your devices can be found
 [here](https://support.xbox.com/en-US/help/hardware-network/controller/connect-xbox-wireless-controller-to-pc)
@@ -232,7 +242,7 @@ Instructions for pairing your devices can be found
 The guide button LED can be controlled via `sysfs`:
 
 ```
-echo 2 | sudo tee /sys/class/leds/gip*/mode
+echo 1 | sudo tee /sys/class/leds/gip*/mode
 echo 5 | sudo tee /sys/class/leds/gip*/brightness
 ```
 
@@ -241,11 +251,12 @@ automatically when a device connects, you can create a new `udev` rule in `/etc/
 the following content:
 
 ```
-ACTION=="add", SUBSYSTEM=="leds", KERNEL=="gip*", ATTR{mode}="2", ATTR{brightness}="5"
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="gip*", ATTR{mode}="1", ATTR{brightness}="5"
 ```
 
 Replace the wildcard (`gip*`) if you want to control the LED of a specific device.
-The modes and the maximum brightness can vary from device to device.
+The brightness goes from `0` to `50`, and the modes are `0` (off), `1` (on), `2` to `4` (blinking: fast, normal, slow),
+`8` and `9` (fading: slow, fast). Not every device supports all of them.
 
 ### Pairing mode
 
@@ -261,65 +272,79 @@ You can enable (`1`) or disable (`0`) the pairing using the following command:
 echo 1 | sudo tee /sys/bus/usb/drivers/xone-dongle/*/pairing
 ```
 
-## Number of active clients and forcing poweroff
+### Number of active clients and forcing poweroff
+
 ```
-# show number of connected controllers
+# show the number of connected controllers and their indices
 cat /sys/bus/usb/drivers/xone-dongle/*/active_clients
 
 # power off selected client (possible values from 0 to 15)
-sudo tee /sys/bus/usb/drivers/xone-dongle/*/poweroff <<< 1
+echo 1 | sudo tee /sys/bus/usb/drivers/xone-dongle/*/poweroff
 
 # power off all connected clients
-sudo tee /sys/bus/usb/drivers/xone-dongle/*/poweroff <<< -1
+echo -1 | sudo tee /sys/bus/usb/drivers/xone-dongle/*/poweroff
 ```
 
-### Disable rumble/vibration ###
+## Module parameters
 
-You can globally disable rumble/vibration with module parameter `disable_rumble` `0|1`. Default is `0`.
-
-Add line `options xone_gip_gamepad disable_rumble=1` to your modprobe.d folder configuration files.
-
-or
-
-Add `xone_gip_gamepad.disable_rumble=1` to your GRUB command-line parameter.
-
-Reload the module or reboot if you changed the GRUB parameter.
+To set a parameter, add a line to a file in `/etc/modprobe.d`, such as `/etc/modprobe.d/xone-options.conf`:
 
 ```
-# You can check if the feature is on/off
-cat /sys/module/xone_gip_gamepad/parameters/disable_rumble
+options xone_gip_gamepad trigger_rumble=1 idle_timeout=10
 ```
 
-### Power off idle gamepads ###
+Or add it to your kernel command line, for example in GRUB: `xone_gip_gamepad.trigger_rumble=1`. Reboot to apply it.
 
-You can make gamepads power off after a number of minutes without input with module parameter `idle_timeout`. Default is `0` (never).
-Pressing a button or moving a trigger or stick counts as input; small stick drift does not.
-
-Add line `options xone_gip_gamepad idle_timeout=10` to your modprobe.d folder configuration files.
-
-or
-
-Add `xone_gip_gamepad.idle_timeout=10` to your GRUB command-line parameter.
-
-The value can also be changed at runtime and applies to the next input:
+Some parameters can also be changed until the next reboot:
 
 ```
 # check the current value
-cat /sys/module/xone_gip_gamepad/parameters/idle_timeout
+cat /sys/module/xone_gip_gamepad/parameters/trigger_rumble
 
-# change it until the next reboot
-sudo tee /sys/module/xone_gip_gamepad/parameters/idle_timeout <<< 10
+# change it
+echo 1 | sudo tee /sys/module/xone_gip_gamepad/parameters/trigger_rumble
 ```
+
+### Disable rumble/vibration
+
+`xone_gip_gamepad.disable_rumble=1` disables rumble/vibration globally. It can't be changed at runtime.
+
+### Trigger rumble
+
+With `xone_gip_gamepad.trigger_rumble=1`, the triggers rumble along with the main motors, stronger the further they are
+pressed. It can be changed at runtime. Games can't control the triggers separately, because Linux has no interface for
+that yet.
+
+### Power off idle gamepads
+
+`xone_gip_gamepad.idle_timeout=10` powers off gamepads after 10 minutes without input. The default is `0` (never), the
+maximum is `14400` (10 days). Pressing a button or moving a trigger or stick counts as input; small stick drift does not.
+It can be changed at runtime and applies to the next input.
+
+### Firmware of the wireless dongle
+
+`xone_dongle.fw_override=0x091e` loads `xone_dongle_091e.bin` instead of the firmware that the driver selects
+automatically. The value is the USB product ID in the name of the file. It can be changed at runtime as root, and applies
+when the dongle is plugged in again.
+
+### MAC address of the wireless dongle
+
+Some counterfeit dongles share the same MAC address, which is a problem if two of them are used near each other. You can
+give the dongle on one of the PCs another address, for example with
+`xone_dongle.override_mac=0x62,0x45,0xbd,0x12,0x34,0x56`. Devices only connect to addresses that start with `62:45:b`,
+so keep the first three bytes and change the others. Pair your devices again afterwards. It applies to all dongles on
+that PC and can't be changed at runtime.
 
 ## Troubleshooting
 
-Uninstall the release version and install a debug build of `xone` (see installation guide).
+Install a debug build of `xone` with `sudo make install-debug` (see installation guide) and reboot. In dongle-only
+mode, use `sudo ./install.sh --debug --dongle-only` instead. If you installed a package, uninstall it first.
 Run `sudo dmesg` to gather logs and check for any error messages related to `xone`.
 If `xone` is not being loaded automatically you might have to reboot your system.
 
 ### Error messages
 
-- `Direct firmware load for xow_dongle.bin failed with error -2`
+- `Direct firmware load for xone_dongle_02fe.bin failed with error -2` (the number depends on the dongle)
     - Download the firmware for the wireless dongle (see installation guide).
 
 ### Input issues

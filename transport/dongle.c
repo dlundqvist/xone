@@ -1684,12 +1684,15 @@ static void xone_dongle_fw_load(struct work_struct *work)
 
 	for (int i = 0; i < 3; i++) {
 		err = xone_mt76_init_radio(mt);
-		if (!err || i == 2 ||
+		if (!err || i == 2 || xone_dongle_fw_load_stopped(dongle) ||
 		    dongle->mt.udev->state == USB_STATE_NOTATTACHED)
 			break;
 		dev_dbg(mt->dev, "%s: init radio failed: %d, retrying (%d/2)\n",
 			__func__, err, i + 1);
 		msleep(500);
+
+		if (xone_dongle_fw_load_stopped(dongle))
+			break;
 	}
 	if (err) {
 		step = "init radio";

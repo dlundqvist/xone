@@ -508,10 +508,11 @@ static atomic_t *xone_wired_port_restarts(struct xone_wired *wired)
 }
 
 /*
- * The Xbox Series controller this was tested with doesn't announce itself again
- * if it stays on while the driver is gone, such as when the module is reloaded
- * or a suspend fails halfway, so restart it. When it was off, it ignored this,
- * and still announced itself once it was turned on.
+ * The Xbox One S and Series controllers this was tested with don't announce
+ * themselves again if they stay on while the driver is gone, such as when the
+ * module is reloaded or a suspend fails halfway, so restart them. When they
+ * were off, this wasn't needed: the One S announced itself right away, and the
+ * Series ignored the restart and announced itself once it was turned on.
  */
 static void xone_wired_restart_controller(struct work_struct *work)
 {
@@ -601,9 +602,10 @@ static int xone_wired_probe(struct usb_interface *intf,
 	/* enable USB remote wakeup */
 	device_wakeup_enable(&wired->udev->dev);
 
-	/* only known to be needed, and to work, with this controller */
+	/* only known to be needed, and to work, with these controllers */
 	if (le16_to_cpu(wired->udev->descriptor.idVendor) == 0x045e &&
-	    le16_to_cpu(wired->udev->descriptor.idProduct) == 0x0b12)
+	    (le16_to_cpu(wired->udev->descriptor.idProduct) == 0x02ea ||
+	     le16_to_cpu(wired->udev->descriptor.idProduct) == 0x0b12))
 		schedule_delayed_work(&wired->restart_work,
 				      XONE_WIRED_ANNOUNCE_TIMEOUT);
 

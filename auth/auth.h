@@ -29,6 +29,7 @@ struct gip_auth {
 	struct shash_desc *shash_transcript;
 	struct shash_desc *shash_prf;
 
+	struct delayed_work work_acknowledge;
 	struct work_struct work_exchange_rsa;
 	struct work_struct work_exchange_ecdh;
 	struct work_struct work_complete;

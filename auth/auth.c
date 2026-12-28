@@ -3,12 +3,20 @@
  * Copyright (C) 2023 Severin von Wnuck-Lipinski <severinvonw@outlook.de>
  */
 
+#include <linux/jiffies.h>
 #include <linux/random.h>
 #include <crypto/hash.h>
 
 #include "auth.h"
 #include "crypto.h"
 #include "../bus/bus.h"
+
+/*
+ * The Thrustmaster Spectra Pro ends its acknowledgment with an empty chunk, as
+ * if it was a chunked packet. It doesn't answer a packet that arrives before
+ * that. Windows sends the next one later as well.
+ */
+#define GIP_AUTH_ACKNOWLEDGE_DELAY msecs_to_jiffies(50)
 
 enum gip_auth_context {
 	GIP_AUTH_CTX_HANDSHAKE = 0x00,
@@ -355,6 +363,18 @@ static int gip_auth_handle_pkt_acknowledge(struct gip_auth *auth)
 	}
 }
 
+static void gip_auth_acknowledge(struct work_struct *work)
+{
+	struct gip_auth *auth = container_of(to_delayed_work(work),
+					     typeof(*auth), work_acknowledge);
+	int err;
+
+	err = gip_auth_handle_pkt_acknowledge(auth);
+	if (err)
+		dev_err(&auth->client->dev, "%s: send pkt failed: %d\n",
+			__func__, err);
+}
+
 static int gip_auth_handle_pkt_hello(struct gip_auth *auth,
 				     void *data, u32 len)
 {
@@ -624,8 +644,11 @@ int gip_auth_process_pkt(struct gip_auth *auth, void *data, u32 len)
 		return -EPROTO;
 
 	if (hdr->options & GIP_AUTH_OPT_ACKNOWLEDGE) {
-		if (hdr->command == 0x01)
-			return gip_auth_handle_pkt_acknowledge(auth);
+		if (hdr->command == 0x01) {
+			schedule_delayed_work(&auth->work_acknowledge,
+					      GIP_AUTH_ACKNOWLEDGE_DELAY);
+			return 0;
+		}
 
 		dev_err(&auth->client->dev, "%s: handshake failed: 0x%02x\n",
 			__func__, hdr->command);
@@ -640,6 +663,7 @@ static void gip_auth_release(void *res)
 {
 	struct gip_auth *auth = res;
 
+	cancel_delayed_work_sync(&auth->work_acknowledge);
 	cancel_work_sync(&auth->work_exchange_rsa);
 	cancel_work_sync(&auth->work_exchange_ecdh);
 	cancel_work_sync(&auth->work_complete);
@@ -674,6 +698,7 @@ int gip_auth_start_handshake(struct gip_auth *auth, struct gip_client *client)
 	auth->shash_transcript = shash_transcript;
 	auth->shash_prf = shash_prf;
 
+	INIT_DELAYED_WORK(&auth->work_acknowledge, gip_auth_acknowledge);
 	INIT_WORK(&auth->work_exchange_rsa, gip_auth_exchange_rsa);
 	INIT_WORK(&auth->work_exchange_ecdh, gip_auth2_exchange_ecdh);
 	INIT_WORK(&auth->work_complete, gip_auth_complete_handshake);

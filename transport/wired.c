@@ -569,7 +569,10 @@ static int xone_wired_probe(struct usb_interface *intf,
 
 	/* newer devices require a reset after system sleep */
 	/* GameSir dongles re-enumerate on reset, which makes probing loop forever */
-	if (le16_to_cpu(wired->udev->descriptor.idVendor) != 0x3537)
+	/* the Flydigi Vader 5S re-enumerates on connect, and also after a reset */
+	if (le16_to_cpu(wired->udev->descriptor.idVendor) != 0x3537 &&
+	    (le16_to_cpu(wired->udev->descriptor.idVendor) != 0x37d7 ||
+	     le16_to_cpu(wired->udev->descriptor.idProduct) != 0x2801))
 		usb_reset_device(wired->udev);
 
 	err = xone_wired_init_data_port(wired, intf);

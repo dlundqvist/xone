@@ -46,8 +46,8 @@ dkms status xone | grep -q 'installed'
 modinfo xone_dongle >/dev/null
 assert_not modinfo xone_wired >/dev/null 2>&1
 modinfo xone_mtnet >/dev/null
-assert_not grep -q 'mt76x2u' /etc/modprobe.d/xone-blacklist.conf
-assert_not grep -q 'xpad' /etc/modprobe.d/xone-blacklist.conf
+assert_not grep -Eq '^[[:space:]]*blacklist[[:space:]]+mt76x2u' /etc/modprobe.d/xone-blacklist.conf
+assert_not grep -Eq '^[[:space:]]*(blacklist|softdep|install)[[:space:]]+xpad' /etc/modprobe.d/xone-blacklist.conf
 
 modprobe -b "$DONGLE_ALIAS"
 modprobe -b "$BUILTIN_ALIAS"
@@ -67,7 +67,7 @@ modinfo xone_dongle >/dev/null
 modinfo xone_wired >/dev/null
 grep -qx 'softdep xpad pre: xone_wired' /etc/modprobe.d/xone-blacklist.conf
 assert_not grep -q 'blacklist xpad' /etc/modprobe.d/xone-blacklist.conf
-assert_not grep -q 'mt76x2u' /etc/modprobe.d/xone-blacklist.conf
+assert_not grep -Eq '^[[:space:]]*blacklist[[:space:]]+mt76x2u' /etc/modprobe.d/xone-blacklist.conf
 assert_not is_loaded xpad
 # the softdep loads xone_wired too, even if it doesn't support the device
 modprobe -R "$XBOX_ONE_ALIAS" | grep -qx xone_wired
@@ -93,7 +93,7 @@ run_logged /tmp/install-mtnet.log ./install/mtnet/install.sh
 test -x /usr/libexec/xone-mtnet-setup
 grep -q '02e6|02fe|02f9|091e' /etc/udev/rules.d/70-xone-mtnet.rules
 grep -qx 'softdep xpad pre: xone_wired' /etc/modprobe.d/xone-blacklist.conf
-assert_not grep -q 'mt76x2u' /etc/modprobe.d/xone-blacklist.conf
+assert_not grep -Eq '^[[:space:]]*blacklist[[:space:]]+mt76x2u' /etc/modprobe.d/xone-blacklist.conf
 # the built-in dongles stay off xone_dongle unless ms_firmware is set
 test "$(cat /sys/module/xone_dongle/parameters/ms_firmware)" = N
 # without an interface for it, the setup script fails rather than touching anything

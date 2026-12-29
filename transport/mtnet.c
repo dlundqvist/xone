@@ -1509,6 +1509,8 @@ static void mtnet_log_gate_state(void)
 		mtnet_peek(MTNET_GATE_TICKS), s[0], s[1], s[2], s[3], s[4], s[5]);
 }
 
+static void mtnet_wow_disarm(void);
+
 /* Runs after mac80211 has stopped the radio; turns the parts we need back on */
 static int mtnet_wow_arm(void)
 {
@@ -1534,6 +1536,7 @@ static int mtnet_wow_arm(void)
 	if (!err)
 		err = mtnet_hw_beacon_start();
 	/* Receive only frames addressed to the dongle while suspended */
+	mtnet.saved_rx_filter = 0;
 	if (!err)
 		err = mtnet_reg_read(MTNET_REG_RX_FILTR_CFG, &mtnet.saved_rx_filter);
 	if (!err)
@@ -1541,9 +1544,22 @@ static int mtnet_wow_arm(void)
 	/* Arm the firmware's wake-on-traffic, with the always-trigger */
 	if (!err)
 		err = mtnet_vwow_arm();
+	if (err) {
+		/*
+		 * Suspend unarmed rather than half configured: wake off,
+		 * beacons, receive filter and MAC back as drv_stop left them,
+		 * and the ROM poster back in place of the stub
+		 */
+		mtnet_wow_disarm();
+		mtnet_reg_rmw(MTNET_REG_MAC_SYS_CTRL,
+			      MTNET_MAC_SYS_ENABLE_TX | MTNET_MAC_SYS_ENABLE_RX, 0);
+		mtnet_restore_gate();
+		netdev_warn(mtnet.ndev, "wake on wireless not armed: %d\n", err);
+		return err;
+	}
 	mtnet.wow_armed = true;
-	netdev_info(mtnet.ndev, "wake on wireless armed: %d\n", err);
-	return err;
+	netdev_info(mtnet.ndev, "wake on wireless armed\n");
+	return 0;
 }
 
 /*
@@ -1552,17 +1568,22 @@ static int mtnet_wow_arm(void)
  * Runs inside mt76x2u's resume wrap, before mac80211 reconfigures, so its
  * state machine sees a stopped radio (no drv_stop warning / disconnect).
  */
-static void mtnet_wow_finish(void)
+static void mtnet_wow_disarm(void)
 {
-	if (!mtnet.wow_armed)
-		return;
-	mtnet.wow_armed = false;
 	mtnet_vwow_param(MTNET_VWOW_ENABLE, 0);
 	mtnet_vwow_param(MTNET_VWOW_TRAFFIC, MTNET_VWOW_TO_ANDES);
 	if (mtnet.saved_rx_filter)
 		mtnet_reg_write(MTNET_REG_RX_FILTR_CFG, mtnet.saved_rx_filter);
 	mtnet_reg_rmw(MTNET_REG_BEACON_TIME_CFG, BIT(16) | BIT(19) | BIT(20), 0);
 	mtnet_reg_write(MTNET_REG_BCN_BYPASS_MASK, 0xffffffff);
+}
+
+static void mtnet_wow_finish(void)
+{
+	if (!mtnet.wow_armed)
+		return;
+	mtnet.wow_armed = false;
+	mtnet_wow_disarm();
 	netdev_info(mtnet.ndev, "wake on wireless disarmed\n");
 }
 

@@ -870,7 +870,7 @@ static int mtnet_rx(struct sk_buff *skb, struct net_device *dev, struct packet_t
 	if (skb_linearize(skb) || skb->len < sizeof(struct ieee80211_radiotap_header))
 		goto drop;
 	rt_len = get_unaligned_le16(skb->data + 2);
-	if (skb->len < rt_len + 24)
+	if (rt_len < sizeof(struct ieee80211_radiotap_header) || skb->len < rt_len + 24)
 		goto drop;
 	f = skb->data + rt_len;
 	len = skb->len - rt_len;
@@ -880,6 +880,9 @@ static int mtnet_rx(struct sk_buff *skb, struct net_device *dev, struct packet_t
 		u32 present = get_unaligned_le32(skb->data + 4);
 
 		while (present & BIT(IEEE80211_RADIOTAP_EXT)) {
+			/* rt_len is within the skb, checked above */
+			if (off + sizeof(present) > rt_len)
+				goto drop;
 			present = get_unaligned_le32(skb->data + off);
 			off += 4;
 		}
@@ -1221,6 +1224,13 @@ static u8 mtnet_cmd_endpoint(struct usb_interface *intf)
 /*
  * Firmware commands go out on the first bulk OUT endpoint behind a TXINFO word,
  * as in mt76x02u_mcu_send_msg(). Sequence 0 means the firmware sends no reply.
+ *
+ * mt76's MCU mutex isn't reachable from here, so firmware commands (these, and
+ * the RAM reads and writes below) may only be sent from the suspend and resume
+ * wraps. The wiphy is a child of the USB interface: it suspends before it and
+ * resumes after it, so mac80211 has stopped mt76x2u and its work is cancelled.
+ * mt76x2u's own commands during resume are sent from the callback we wrap, in
+ * the same thread, and it only reads the response endpoint while sending one.
  */
 static int mtnet_mcu_send(u8 cmd, const void *data, unsigned int len)
 {

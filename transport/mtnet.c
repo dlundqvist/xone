@@ -277,9 +277,9 @@ static void mtnet_beacon_body(u8 *body, u64 timestamp)
 	u8 *ie = body + 14;
 
 	memset(body, 0, MTNET_BEACON_BODY_LEN);
-	*(__le64 *)body = cpu_to_le64(timestamp);
-	*(__le16 *)(body + 8) = cpu_to_le16(MTNET_BEACON_TU);
-	*(__le16 *)(body + 10) = cpu_to_le16(0xc631);
+	put_unaligned_le64(timestamp, body);
+	put_unaligned_le16(MTNET_BEACON_TU, body + 8);
+	put_unaligned_le16(0xc631, body + 10);
 	/* An empty SSID element sits at body[12..13], left zero */
 	memcpy(ie, prefix, sizeof(prefix));
 	ie[8] = READ_ONCE(pairing) ? 1 : 0;
@@ -1858,15 +1858,22 @@ static void mtnet_start(struct net_device *dev)
 
 static void mtnet_stop(void)
 {
-	int i;
+	u8 addrs[MTNET_MAX_CLIENTS][ETH_ALEN];
+	unsigned long flags;
+	int i, count = 0;
 
 	if (!READ_ONCE(mtnet.running))
 		return;
 	WRITE_ONCE(mtnet.running, false);
 	dev_remove_pack(&mtnet.ptype);
+	/* Event work still queued on mtnet.wq can free clients meanwhile */
+	spin_lock_irqsave(&mtnet.lock, flags);
 	for (i = 0; i < MTNET_MAX_CLIENTS; i++)
 		if (mtnet.clients[i])
-			mtnet_send_disassoc(mtnet.clients[i]->address);
+			ether_addr_copy(addrs[count++], mtnet.clients[i]->address);
+	spin_unlock_irqrestore(&mtnet.lock, flags);
+	for (i = 0; i < count; i++)
+		mtnet_send_disassoc(addrs[i]);
 	hrtimer_cancel(&mtnet.beacon_timer);
 	cancel_delayed_work_sync(&mtnet.timeout_work);
 	cancel_delayed_work_sync(&mtnet.keepalive_work);

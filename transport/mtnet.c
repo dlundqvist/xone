@@ -214,6 +214,8 @@ static struct {
 	u32 saved_rx_filter;
 	/* Set while the re-probe queued at resume hasn't brought the transport back */
 	bool reprobing;
+	/* The dongle's interface: mt76x2u's callbacks are shared by all its devices */
+	struct usb_interface *intf;
 } mtnet;
 
 static void mtnet_xmit(struct sk_buff *skb)
@@ -495,12 +497,19 @@ static int mtnet_set_encryption_key(struct gip_adapter *adap, u8 *key, int len)
 		crypto_free_aead(aead);
 		return err;
 	}
+	/*
+	 * Transmit uses the key and packet number under the adapter's send_lock,
+	 * receive under mtnet.lock (which it holds while GIP may send, so take
+	 * them in that order)
+	 */
 	spin_lock_irqsave(&mtnet.lock, flags);
+	spin_lock(&adap->send_lock);
 	old = client->aead;
 	client->aead = aead;
 	/* Starts where the hardware key setup starts its IV: packet number 1 */
 	client->tx_pn = 1;
 	client->rx_pn = 0;
+	spin_unlock(&adap->send_lock);
 	spin_unlock_irqrestore(&mtnet.lock, flags);
 	if (old)
 		crypto_free_aead(old);
@@ -1402,15 +1411,15 @@ static const struct mtnet_ram_word mtnet_gate[] = {
 #define MTNET_WAKE_POSTER_ADDR 0x1002e0
 #define MTNET_WAKE_POSTER_ROM  0x00008918
 
-static void mtnet_mcu_ram_write(const struct mtnet_ram_word *w, int n)
+static int mtnet_mcu_ram_write(const struct mtnet_ram_word *w, int n)
 {
 	static u8 seq;
 	u8 *buf = kzalloc(64, GFP_KERNEL);
-	int i, actual;
+	int i, actual, err = 0;
 
 	if (!buf)
-		return;
-	for (i = 0; i < n; i++) {
+		return -ENOMEM;
+	for (i = 0; i < n && !err; i++) {
 		seq = seq % 15 + 1;
 		memset(buf, 0, 16);
 		put_unaligned_le32(8 | FIELD_PREP(GENMASK(19, 16), seq) |
@@ -1419,27 +1428,29 @@ static void mtnet_mcu_ram_write(const struct mtnet_ram_word *w, int n)
 				   MTNET_MCU_MSG_TYPE_CMD, buf);
 		put_unaligned_le32(w[i].addr, buf + 4);
 		put_unaligned_le32(w[i].val, buf + 8);
-		if (!usb_bulk_msg(mtnet.udev, usb_sndbulkpipe(mtnet.udev, mtnet.cmd_ep),
-				  buf, 16, &actual, MTNET_VEND_TIMEOUT_MS))
-			usb_bulk_msg(mtnet.udev, usb_rcvbulkpipe(mtnet.udev, 0x85),
-				     buf, 64, &actual, 300);
+		err = usb_bulk_msg(mtnet.udev, usb_sndbulkpipe(mtnet.udev, mtnet.cmd_ep),
+				   buf, 16, &actual, MTNET_VEND_TIMEOUT_MS);
+		if (!err)
+			err = usb_bulk_msg(mtnet.udev, usb_rcvbulkpipe(mtnet.udev, 0x85),
+					   buf, 64, &actual, 300);
 	}
 	kfree(buf);
+	return err;
 }
 
-static void mtnet_install_gate(void)
+static int mtnet_install_gate(void)
 {
-	mtnet_mcu_ram_write(mtnet_gate, ARRAY_SIZE(mtnet_gate));
+	return mtnet_mcu_ram_write(mtnet_gate, ARRAY_SIZE(mtnet_gate));
 }
 
 /* Put the wake-poster pointer back to the ROM poster before mt76x2u reloads */
-static void mtnet_restore_gate(void)
+static int mtnet_restore_gate(void)
 {
 	static const struct mtnet_ram_word r[] = {
 		{ MTNET_WAKE_POSTER_ADDR, MTNET_WAKE_POSTER_ROM },
 	};
 
-	mtnet_mcu_ram_write(r, ARRAY_SIZE(r));
+	return mtnet_mcu_ram_write(r, ARRAY_SIZE(r));
 }
 
 /*
@@ -1503,8 +1514,18 @@ static int mtnet_wow_arm(void)
 {
 	int err;
 
-	/* Install the spurious-wake filter stub before arming (see above) */
-	mtnet_install_gate();
+	/*
+	 * Install the spurious-wake filter stub before arming (see above).
+	 * Without it the firmware's timer wakes the host every ~10 s, so don't
+	 * arm if it can't be installed, and put the ROM poster back in case
+	 * some of it was written.
+	 */
+	err = mtnet_install_gate();
+	if (err) {
+		mtnet_restore_gate();
+		netdev_warn(mtnet.ndev, "wake on wireless not armed: gate install failed: %d\n", err);
+		return err;
+	}
 	mtnet_log_gate_state();
 	/* MAC transmit and receive on (drv_stop turned them off) */
 	err = mtnet_reg_rmw(MTNET_REG_MAC_SYS_CTRL, 0,
@@ -1640,6 +1661,20 @@ static void mtnet_power_off_clients(struct work_struct *work)
 			gip_power_off_adapter(mtnet.clients[i]->adapter);
 }
 
+static bool mtnet_has_clients(void)
+{
+	unsigned long flags;
+	bool any = false;
+	int i;
+
+	spin_lock_irqsave(&mtnet.lock, flags);
+	for (i = 0; i < MTNET_MAX_CLIENTS; i++)
+		if (mtnet.clients[i])
+			any = true;
+	spin_unlock_irqrestore(&mtnet.lock, flags);
+	return any;
+}
+
 /* True while any client was heard from within the last MTNET_PWR_OFF_QUIET_MS */
 static bool mtnet_clients_awake(void)
 {
@@ -1673,20 +1708,21 @@ static int mtnet_pm_notify(struct notifier_block *nb, unsigned long action, void
 	if (action != PM_SUSPEND_PREPARE && action != PM_HIBERNATION_PREPARE)
 		return NOTIFY_DONE;
 	mtnet_wait_for_reprobe();
-	if (!READ_ONCE(mtnet.running) || !mtnet_clients_awake())
+	if (!READ_ONCE(mtnet.running) || !mtnet_has_clients())
 		return NOTIFY_DONE;
 
+	/* Every connected client, also one that's been quiet for a while */
 	WRITE_ONCE(pairing, false);
 	deadline = jiffies + msecs_to_jiffies(MTNET_PWR_OFF_TIMEOUT_MS);
-	while (READ_ONCE(mtnet.running) && mtnet_clients_awake() &&
-	       time_before(jiffies, deadline)) {
+	do {
 		if (time_after_eq(jiffies, next)) {
 			queue_work(mtnet.wq, &mtnet.poweroff_work);
 			flush_work(&mtnet.poweroff_work);
 			next = jiffies + HZ;
 		}
 		msleep(50);
-	}
+	} while (READ_ONCE(mtnet.running) && mtnet_clients_awake() &&
+		 time_before(jiffies, deadline));
 	if (mtnet_clients_awake())
 		pr_info("xone_mtnet: a controller is still on as the system sleeps\n");
 	else
@@ -1698,21 +1734,39 @@ static struct notifier_block mtnet_pm_nb = { .notifier_call = mtnet_pm_notify };
 
 static int mtnet_suspend_wrap(struct usb_interface *intf, pm_message_t message)
 {
-	if (READ_ONCE(mtnet.running)) {
+	bool quiesced = false;
+	int ret;
+
+	if (intf == READ_ONCE(mtnet.intf) && READ_ONCE(mtnet.running)) {
 		mtnet_quiesce();
+		quiesced = true;
 		/* mt76x2u's .suspend runs after mac80211's drv_stop: arm here */
 		if (READ_ONCE(wake)) {
 			mtnet_reassert_wakeup();
 			mtnet_wow_arm();
 		}
 	}
-	return mtnet_orig_suspend ? mtnet_orig_suspend(intf, message) : 0;
+	ret = mtnet_orig_suspend ? mtnet_orig_suspend(intf, message) : 0;
+	/*
+	 * Suspend was vetoed: nothing will call resume for this interface, so
+	 * undo the arm and re-probe as a resume would, which starts the
+	 * transport again
+	 */
+	if (ret && quiesced) {
+		if (mtnet.wow_armed)
+			mtnet_restore_gate();
+		mtnet_wow_finish();
+		mtnet_reprobe_after_resume(intf);
+	}
+	return ret;
 }
 
 static int mtnet_resume_wrap(struct usb_interface *intf)
 {
 	int ret;
 
+	if (intf != READ_ONCE(mtnet.intf))
+		return mtnet_orig_resume ? mtnet_orig_resume(intf) : 0;
 	mtnet_release_rom_semaphore();
 	if (mtnet.wow_armed) {
 		mtnet_log_gate_state();
@@ -1728,6 +1782,8 @@ static int mtnet_reset_resume_wrap(struct usb_interface *intf)
 {
 	int ret;
 
+	if (intf != READ_ONCE(mtnet.intf))
+		return mtnet_orig_reset_resume ? mtnet_orig_reset_resume(intf) : 0;
 	mtnet_release_rom_semaphore();
 	if (mtnet.wow_armed) {
 		mtnet_log_gate_state();
@@ -1785,6 +1841,7 @@ static void mtnet_start(struct net_device *dev)
 	mtnet.button_down = false;
 	mtnet.wow_armed = false;
 	mtnet.ptype.dev = dev;
+	WRITE_ONCE(mtnet.intf, to_usb_interface(dev->dev.parent));
 	WRITE_ONCE(mtnet.running, true);
 	WRITE_ONCE(mtnet.reprobing, false);
 	mtnet_wrap_resume(to_usb_interface(dev->dev.parent));
@@ -1819,6 +1876,7 @@ static void mtnet_stop(void)
 		mtnet_remove_client(i);
 	mtnet_set_led(MTNET_LED_OFF);
 	mtnet_unwrap_resume(to_usb_interface(mtnet.ndev->dev.parent));
+	WRITE_ONCE(mtnet.intf, NULL);
 	usb_put_dev(mtnet.udev);
 	mtnet.udev = NULL;
 	dev_put(mtnet.ndev);

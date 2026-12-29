@@ -281,9 +281,9 @@ Xbox One controllers, so `xone_wired` has to be loaded before it. `install/modpr
 is part of your initramfs, regenerate it after installing `xone`, and make sure that it also includes `xone_wired` and
 the installed modprobe configuration.
 
-If you only use the Xbox Wireless Dongle, install with `sudo make install-dongle` (`./install.sh --dongle-only`, or
-build with `XONE_WIRED=0` and use `install/modprobe-dongle.conf`). That omits `xone_wired` and leaves the in-tree
-`xpad` driver enabled for both Xbox 360 and wired Xbox One controllers.
+If you only use the Xbox Wireless Dongle, install with `sudo make install-dongle` (`./install.sh --dongle-only` and then
+`./install/mtnet/install.sh --dongle-only`, or build with `XONE_WIRED=0` and use `install/mtnet/modprobe-dongle.conf`).
+That omits `xone_wired` and leaves the in-tree `xpad` driver enabled for both Xbox 360 and wired Xbox One controllers.
 
 ## Wireless pairing
 

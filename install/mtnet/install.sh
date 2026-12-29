@@ -3,7 +3,8 @@
 # with MediaTek's firmware, including wake on wireless, or removes that setup
 # with --remove. xone_dongle no longer claims 045e:02fe, so after --remove that
 # dongle works only as a plain mt76x2u Wi-Fi adapter; the old and built-in
-# dongles stay on xone_dongle either way. Requires iw. Replug the dongle afterwards.
+# dongles stay on xone_dongle either way. --dongle-only leaves xpad in charge of
+# all wired controllers. Requires iw. Replug the dongle afterwards.
 set -eu
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -24,7 +25,11 @@ else
     fi
     install -D -m 755 xone-mtnet-setup /usr/libexec/xone-mtnet-setup
     install -D -m 644 70-xone-mtnet.rules /etc/udev/rules.d/70-xone-mtnet.rules
-    install -D -m 644 modprobe.conf /etc/modprobe.d/xone-blacklist.conf
+    if [ "${1:-}" == --dongle-only ]; then
+        install -D -m 644 modprobe-dongle.conf /etc/modprobe.d/xone-blacklist.conf
+    else
+        install -D -m 644 modprobe.conf /etc/modprobe.d/xone-blacklist.conf
+    fi
 fi
 
 udevadm control --reload

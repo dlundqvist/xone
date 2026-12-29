@@ -142,7 +142,7 @@ Remove that file and reboot to go back to `xone_mtnet`. The old and new dongles 
 use `xone_mtnet`; `xone_dongle` no longer claims them.
 
 > [!TIP]
-> The `xone-dongle.fw_override=0x0000` module paramter can be used to load a different firmware file than the one selected automatically by the driver. The value is the USB PID contained in the fw file eg. `xone_dongle_02e6.bin`
+> The `xone-dongle.fw_override=0x0000` module parameter can be used to load a different firmware file than the one selected automatically by the driver. The value is the USB PID contained in the fw file eg. `xone_dongle_02e6.bin`
 
 ## Releases
 
@@ -288,7 +288,7 @@ is part of your initramfs, regenerate it after installing `xone`, and make sure 
 the installed modprobe configuration.
 
 If you only use the Xbox Wireless Dongle, install with `sudo make install-dongle` (`./install.sh --dongle-only` and then
-`./install/mtnet/install.sh --dongle-only`, or build with `XONE_WIRED=0` and use `install/mtnet/modprobe-dongle.conf`).
+`./install/mtnet/install.sh --dongle-only`, or build with `XONE_WIRED=0` and use `install/modprobe-dongle.conf`).
 That omits `xone_wired` and leaves the in-tree `xpad` driver enabled for both Xbox 360 and wired Xbox One controllers.
 
 ## Wireless pairing

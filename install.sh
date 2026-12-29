@@ -94,11 +94,6 @@ if dkms install -m xone -v "$version" --force; then
             modprobe -r xpad
         fi
     fi
-
-    # Avoid conflicts between mt76x2u and xone
-    if lsmod | grep -q '^mt76x2u'; then
-        modprobe -r mt76x2u
-    fi
 else
     if [ -r "$log" ]; then
         cat "$log" >&2

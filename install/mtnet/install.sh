@@ -26,7 +26,7 @@ else
     install -D -m 755 xone-mtnet-setup /usr/libexec/xone-mtnet-setup
     install -D -m 644 70-xone-mtnet.rules /etc/udev/rules.d/70-xone-mtnet.rules
     if [ "${1:-}" == --dongle-only ]; then
-        install -D -m 644 modprobe-dongle.conf /etc/modprobe.d/xone-blacklist.conf
+        install -D -m 644 ../modprobe-dongle.conf /etc/modprobe.d/xone-blacklist.conf
     else
         install -D -m 644 modprobe.conf /etc/modprobe.d/xone-blacklist.conf
     fi

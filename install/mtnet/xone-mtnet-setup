@@ -2,7 +2,8 @@
 # Prepares an Xbox wireless dongle's mt76x2u interface for xone_mtnet, which
 # attaches when the interface comes up. Run by udev, either with the
 # interface's index when it appears (its name may have changed since udev read
-# the rule), or with "rfkill <name>" when the dongle's radio was blocked.
+# the rule), with "rfkill <name>" when the dongle's radio was blocked, or with
+# "bind <product ID>" when a built-in dongle appears, which mt76x2u doesn't list.
 #
 # mt76x2u registers the dongle as a Wi-Fi radio, so turning Wi-Fi off in
 # NetworkManager, or systemd-rfkill restoring that at boot, soft-blocks it
@@ -22,6 +23,23 @@ fail() {
 	log "${iface:-?}: $*"
 	exit 1
 }
+
+if [ "${1:-}" = bind ]; then
+	iface=${2:-}
+	case $iface in
+	02f9|091e) ;;
+	*) fail "not a built-in dongle" ;;
+	esac
+	# xone_dongle.ms_firmware=1 keeps it on Microsoft's firmware
+	modprobe xone_dongle 2>/dev/null
+	[ "$(cat /sys/module/xone_dongle/parameters/ms_firmware 2>/dev/null)" = Y ] && exit 0
+	modprobe mt76x2u || fail "can't load mt76x2u"
+	# Already added: the kernel matched the dongle against it when it appeared
+	grep -qix "045e $iface" /sys/bus/usb/drivers/mt76x2u/new_id 2>/dev/null && exit 0
+	echo "045e $iface" > /sys/bus/usb/drivers/mt76x2u/new_id ||
+		fail "can't add the dongle's ID to mt76x2u"
+	exit 0
+fi
 
 if [ "${1:-}" = rfkill ]; then
 	for dir in /sys/class/net/*/phy80211/"${2:-}"; do

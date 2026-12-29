@@ -72,12 +72,14 @@ Always update your Xbox devices to the latest firmware version!
 
 ## Wireless dongle
 
-The Xbox Wireless Dongles, old (`045e:02e6`) and new (`045e:02fe`), run on the kernel's `mt76x2u` driver and
-Mediatek's firmware from `linux-firmware`, through the `xone_mtnet` module. No firmware from Microsoft is needed.
-`make install` sets this up, and the dongle is ready once it's replugged.
+The Xbox Wireless Dongles, old (`045e:02e6`) and new (`045e:02fe`), and the ones built into some laptops (`045e:02f9`
+in some ASUS and Lenovo laptops, `045e:091e` in the Surface Book 2), run on the kernel's `mt76x2u` driver and Mediatek's
+firmware from `linux-firmware`, through the `xone_mtnet` module. No firmware from Microsoft is needed. `make install`
+sets this up, and the dongle is ready once it's replugged (or, for a built-in dongle, after a reboot).
 
-The built-in dongles (`045e:02f9` and `045e:091e`) don't run on `mt76x2u`, so they use the `xone_dongle` module and
-Microsoft's firmware (see *Dongles that need Microsoft's firmware*).
+`mt76x2u` doesn't list the built-in dongles, so the udev rule adds their IDs to it. They haven't been tested with
+`xone_mtnet` yet; if one doesn't work, run it on Microsoft's firmware instead (see *Using Microsoft's firmware for
+the built-in dongles*).
 
 The dongle's button and LED work as usual: press the button to start pairing, and the LED blinks while pairing, stays
 on while a controller is connected, and is off otherwise.
@@ -118,22 +120,26 @@ Known limits:
   Microsoft's firmware, the module doesn't look for a quiet channel. Only channel 153 has been tested since the timing
   fixes, and channels 36 and 40 dropped controllers before them.
 - More than one dongle isn't supported.
+- The built-in dongles (`045e:02f9`, `045e:091e`) are untested with `xone_mtnet`.
 - Waking takes up to about 10 seconds longer than the controller's normal connection time, because the dongle checks
   for a controller about every 10 seconds while the computer sleeps.
 - Wake on wireless relies on a small patch to Mediatek's firmware in the dongle's memory that is specific to the
   firmware build in `linux-firmware`.
 - Only the Xbox One S (1708) and Elite Series 1 controllers have been tested. Wireless headset audio is untested.
 
-### Dongles that need Microsoft's firmware
+### Using Microsoft's firmware for the built-in dongles
 
-The `xone_dongle` module drives the old and built-in dongles with Microsoft's firmware. The firmware can't be
-redistributed, so it's downloaded from Microsoft, under Microsoft's Terms of Use, and needs `curl` and `bsdtar`:
+The `xone_dongle` module can still drive the built-in dongles (`045e:02f9`, `045e:091e`) with Microsoft's firmware.
+The firmware can't be redistributed, so it's downloaded from Microsoft, under Microsoft's Terms of Use, and needs
+`curl` and `bsdtar`. Then set `xone_dongle.ms_firmware=1` and reboot:
 
 ```shell
 sudo ./install/firmware.sh
+echo 'options xone_dongle ms_firmware=1' | sudo tee /etc/modprobe.d/xone-dongle-ms-firmware.conf
 ```
 
-The old and new dongles (`045e:02e6` and `045e:02fe`) always use `xone_mtnet`; `xone_dongle` no longer claims them.
+Remove that file and reboot to go back to `xone_mtnet`. The old and new dongles (`045e:02e6` and `045e:02fe`) always
+use `xone_mtnet`; `xone_dongle` no longer claims them.
 
 > [!TIP]
 > The `xone-dongle.fw_override=0x0000` module paramter can be used to load a different firmware file than the one selected automatically by the driver. The value is the USB PID contained in the fw file eg. `xone_dongle_02e6.bin`
@@ -410,8 +416,8 @@ If `xone` is not being loaded automatically you might have to reboot your system
 ### Error messages
 
 - `Direct firmware load for xone_dongle_02fe.bin failed with error -2` (the number depends on the dongle)
-    - An old or built-in dongle is in use but Microsoft's firmware isn't installed. Download it (see *Dongles that need
-      Microsoft's firmware*).
+    - A built-in dongle is set to use Microsoft's firmware, but it isn't installed. Download it (see *Using Microsoft's
+      firmware for the built-in dongles*).
 
 ### Input issues
 

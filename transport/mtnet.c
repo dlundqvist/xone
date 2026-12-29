@@ -211,6 +211,7 @@ static struct {
 	/* Wake on wireless */
 	u8 cmd_ep;
 	bool wow_armed;
+	bool gate_installed;	/* the wake poster may point at our stub */
 	u32 saved_rx_filter;
 	/* Set while the re-probe queued at resume hasn't brought the transport back */
 	bool reprobing;
@@ -1076,7 +1077,6 @@ static void mtnet_timeout(struct work_struct *work)
 		WRITE_ONCE(pairing, false);
 
 	for (i = 0; i < MTNET_MAX_CLIENTS; i++) {
-		struct mtnet_client *idle = NULL;
 		unsigned int idle_min = READ_ONCE(idle_poweroff) ? READ_ONCE(idle_timeout) : 0;
 		u8 addr[ETH_ALEN];
 		bool expired, stalled = false;
@@ -1105,16 +1105,14 @@ static void mtnet_timeout(struct work_struct *work)
 			else if (ready && !c->idle_off &&
 			    time_after(jiffies, c->last_input + (unsigned long)idle_min * 60 * HZ)) {
 				c->idle_off = true;
-				idle = c;
+				netdev_info(mtnet.ndev,
+					    "turning off %pM after %u minutes without input\n",
+					    c->address, idle_min);
+				/* Under the lock: receiving can remove the GIP client */
+				gip_power_off_adapter(c->adapter);
 			}
 		}
 		spin_unlock_irqrestore(&mtnet.lock, flags);
-		/* Clients are only freed on this (ordered) workqueue, so idle stays valid */
-		if (idle) {
-			netdev_info(mtnet.ndev, "turning off %pM after %u minutes without input\n",
-				    idle->address, idle_min);
-			gip_power_off_adapter(idle->adapter);
-		}
 		if (expired)
 			mtnet_remove_client(i);
 		if (stalled) {
@@ -1450,17 +1448,35 @@ static int mtnet_mcu_ram_write(const struct mtnet_ram_word *w, int n)
 
 static int mtnet_install_gate(void)
 {
+	/* Also when it fails, as some of it may have been written */
+	mtnet.gate_installed = true;
 	return mtnet_mcu_ram_write(mtnet_gate, ARRAY_SIZE(mtnet_gate));
 }
 
-/* Put the wake-poster pointer back to the ROM poster before mt76x2u reloads */
-static int mtnet_restore_gate(void)
+/*
+ * Put the wake-poster pointer back to the ROM poster before mt76x2u reloads.
+ * Resume carries on if this fails: when the dongle lost power there's no
+ * firmware left to answer (or to jump into the stub), and mt76x2u has to load
+ * it again. The re-probe after resume reloads it too, so stopping mt76x2u's
+ * resume wouldn't avoid the reload.
+ */
+static void mtnet_restore_gate(void)
 {
 	static const struct mtnet_ram_word r[] = {
 		{ MTNET_WAKE_POSTER_ADDR, MTNET_WAKE_POSTER_ROM },
 	};
 
-	return mtnet_mcu_ram_write(r, ARRAY_SIZE(r));
+	int err;
+
+	if (!mtnet.gate_installed)
+		return;
+	err = mtnet_mcu_ram_write(r, ARRAY_SIZE(r));
+	if (err)
+		err = mtnet_mcu_ram_write(r, ARRAY_SIZE(r));
+	if (err)
+		netdev_warn(mtnet.ndev, "couldn't restore the firmware's wake handler: %d\n", err);
+	else
+		mtnet.gate_installed = false;
 }
 
 /*
@@ -1682,14 +1698,17 @@ static void mtnet_wait_for_reprobe(void)
 	}
 }
 
-/* Runs on the ordered mtnet.wq, which is the only place clients are freed */
+/* Under the lock, as the receive path can remove an adapter's GIP client */
 static void mtnet_power_off_clients(struct work_struct *work)
 {
+	unsigned long flags;
 	int i;
 
+	spin_lock_irqsave(&mtnet.lock, flags);
 	for (i = 0; i < MTNET_MAX_CLIENTS; i++)
 		if (mtnet.clients[i])
 			gip_power_off_adapter(mtnet.clients[i]->adapter);
+	spin_unlock_irqrestore(&mtnet.lock, flags);
 }
 
 static bool mtnet_has_clients(void)
@@ -1784,8 +1803,7 @@ static int mtnet_suspend_wrap(struct usb_interface *intf, pm_message_t message)
 	 * transport again
 	 */
 	if (ret && quiesced) {
-		if (mtnet.wow_armed)
-			mtnet_restore_gate();
+		mtnet_restore_gate();
 		mtnet_wow_finish();
 		mtnet_reprobe_after_resume(intf);
 	}
@@ -1799,10 +1817,9 @@ static int mtnet_resume_wrap(struct usb_interface *intf)
 	if (intf != READ_ONCE(mtnet.intf))
 		return mtnet_orig_resume ? mtnet_orig_resume(intf) : 0;
 	mtnet_release_rom_semaphore();
-	if (mtnet.wow_armed) {
+	if (mtnet.wow_armed)
 		mtnet_log_gate_state();
-		mtnet_restore_gate();
-	}
+	mtnet_restore_gate();
 	ret = mtnet_orig_resume ? mtnet_orig_resume(intf) : 0;
 	mtnet_wow_finish();
 	mtnet_reprobe_after_resume(intf);
@@ -1816,16 +1833,21 @@ static int mtnet_reset_resume_wrap(struct usb_interface *intf)
 	if (intf != READ_ONCE(mtnet.intf))
 		return mtnet_orig_reset_resume ? mtnet_orig_reset_resume(intf) : 0;
 	mtnet_release_rom_semaphore();
-	if (mtnet.wow_armed) {
+	if (mtnet.wow_armed)
 		mtnet_log_gate_state();
-		mtnet_restore_gate();
-	}
+	mtnet_restore_gate();
 	ret = mtnet_orig_reset_resume ? mtnet_orig_reset_resume(intf) : 0;
 	mtnet_wow_finish();
 	mtnet_reprobe_after_resume(intf);
 	return ret;
 }
 
+/*
+ * Unloading this module can't race with a wrapped callback. mt76x2u doesn't
+ * support autosuspend, so they only run during system sleep, after userspace is
+ * frozen and before it's thawed. The freezer waits for a delete_module() that
+ * has already started to finish first.
+ */
 static void mtnet_wrap_resume(struct usb_interface *intf)
 {
 	struct usb_driver *drv;
@@ -1871,6 +1893,7 @@ static void mtnet_start(struct net_device *dev)
 	mtnet.led = MTNET_LED_UNSET;
 	mtnet.button_down = false;
 	mtnet.wow_armed = false;
+	mtnet.gate_installed = false;
 	mtnet.ptype.dev = dev;
 	WRITE_ONCE(mtnet.intf, to_usb_interface(dev->dev.parent));
 	WRITE_ONCE(mtnet.running, true);

@@ -54,10 +54,11 @@ struct gip_adapter {
 	struct gip_client *clients[GIP_MAX_CLIENTS];
 	struct workqueue_struct *clients_wq;
 
-	/* serializes access to data sequence number */
+	/* serializes access to data and auth sequence numbers */
 	spinlock_t send_lock;
 
 	u8 data_sequence;
+	u8 auth_sequence;
 	u8 audio_sequence;
 
 	/* the main device (client 0) has announced itself */

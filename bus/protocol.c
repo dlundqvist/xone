@@ -372,6 +372,7 @@ static int gip_send_pkt_simple(struct gip_client *client,
 {
 	struct gip_adapter *adap = client->adapter;
 	struct gip_adapter_buffer buf = {};
+	u8 *sequence = &adap->data_sequence;
 	int hdr_len, err;
 	unsigned long flags;
 
@@ -391,9 +392,13 @@ static int gip_send_pkt_simple(struct gip_client *client,
 		goto err_unlock;
 	}
 
+	/* authentication packets are numbered separately, like on Windows */
+	if (hdr->command == GIP_CMD_AUTHENTICATE)
+		sequence = &adap->auth_sequence;
+
 	/* sequence number is always greater than zero */
 	while (!hdr->sequence)
-		hdr->sequence = adap->data_sequence++;
+		hdr->sequence = (*sequence)++;
 
 	gip_encode_header(hdr, buf.data);
 	if (data)

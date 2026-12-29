@@ -634,7 +634,8 @@ int gip_auth_process_pkt(struct gip_auth *auth, void *data, u32 len)
 {
 	struct gip_auth_header_handshake *hdr = data;
 
-	if (!auth->client)
+	/* everything else in auth is set before the client */
+	if (!smp_load_acquire(&auth->client))
 		return -ENODEV;
 
 	if (len < sizeof(*hdr))
@@ -694,7 +695,6 @@ int gip_auth_start_handshake(struct gip_auth *auth, struct gip_client *client)
 		return PTR_ERR(shash_prf);
 	}
 
-	auth->client = client;
 	auth->shash_transcript = shash_transcript;
 	auth->shash_prf = shash_prf;
 
@@ -706,6 +706,9 @@ int gip_auth_start_handshake(struct gip_auth *auth, struct gip_client *client)
 	err = devm_add_action_or_reset(&client->dev, gip_auth_release, auth);
 	if (err)
 		return err;
+
+	/* packets can be processed from now on */
+	smp_store_release(&auth->client, client);
 
 	return gip_auth_send_pkt_hello(auth);
 }

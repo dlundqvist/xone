@@ -48,6 +48,17 @@ channel=$(cat "$param") || fail "can't read $param"
 exec 9>"/run/lock/xone-mtnet-$iface.lock" || fail "can't open the lock file"
 flock -w 30 9 || fail "timed out waiting for another setup run"
 
+# Hardware acknowledges frames sent to this address, and paired controllers
+# look for it, so it can't be a randomized one. Controllers only connect to
+# 62:45:bx:xx:xx:xx, and some dongles have 6c:5d:3a:xx:xx:xx in their eFuse,
+# so rewrite those like xone_dongle does
+address=$(cat "/sys/class/net/$iface/phy80211/macaddress") ||
+	fail "can't read the hardware MAC address"
+case $address in
+62:*) ;;
+*) address=62:45:bd:${address#*:*:*:} ;;
+esac
+
 blocked() {
 	for soft in /sys/class/net/"$iface"/phy80211/rfkill*/soft; do
 		[ -e "$soft" ] && [ "$(cat "$soft")" != 0 ] && return 0
@@ -58,8 +69,7 @@ blocked() {
 set_up() {
 	! blocked &&
 		ip -o link show "$iface" | grep -q '<[^>]*[<,]UP[,>]' &&
-		[ "$(cat "/sys/class/net/$iface/address")" = \
-		  "$(cat "/sys/class/net/$iface/phy80211/macaddress")" ] &&
+		[ "$(cat "/sys/class/net/$iface/address")" = "$address" ] &&
 		iw dev "$iface" info | grep -q 'type monitor' &&
 		iw dev "$iface" info | grep -q "channel $channel "
 }
@@ -75,10 +85,7 @@ for soft in /sys/class/net/"$iface"/phy80211/rfkill*/soft; do
 done
 
 ip link set "$iface" down || fail "can't set the interface down"
-# Hardware acknowledges frames sent to this address, and paired controllers
-# look for it, so it can't be a randomized one
-ip link set "$iface" address "$(cat "/sys/class/net/$iface/phy80211/macaddress")" ||
-	fail "can't set the hardware MAC address"
+ip link set "$iface" address "$address" || fail "can't set the MAC address"
 iw dev "$iface" set type monitor || fail "can't set monitor mode"
 ip link set "$iface" up || fail "can't set the interface up"
 iw dev "$iface" set channel "$channel" HT20 || fail "can't set channel $channel"

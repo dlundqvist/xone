@@ -5,6 +5,7 @@
 
 #include <linux/module.h>
 #include <linux/hrtimer.h>
+#include <linux/jiffies.h>
 #include <linux/kref.h>
 #include <linux/slab.h>
 #include <linux/version.h>
@@ -33,6 +34,7 @@
 #define GIP_HS_CONFIG_DELAY msecs_to_jiffies(10)
 #define GIP_HS_POWER_ON_DELAY msecs_to_jiffies(250)
 #define GIP_HS_START_DELAY_MS 500
+#define GIP_HS_KEEP_AWAKE_INTERVAL (60 * HZ)
 
 static struct gip_vidpid GIP_HS_CHECK_AUTH_IDS[] = {
 	{ 0x1532, 0x0a16 }, // Razer Thresher
@@ -78,6 +80,9 @@ struct gip_headset {
 	struct hrtimer timer;
 	struct hrtimer start_audio_timer;
 	void *buffer;
+
+	/* when to restart the idle timer of the device again */
+	u64 keep_awake;
 
 	struct gip_headset_stream {
 		struct snd_pcm_substream *substream;
@@ -159,10 +164,10 @@ static int gip_headset_pcm_trigger(struct snd_pcm_substream *sub, int cmd)
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
-		stream->substream = sub;
+		WRITE_ONCE(stream->substream, sub);
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
-		stream->substream = NULL;
+		WRITE_ONCE(stream->substream, NULL);
 		break;
 	default:
 		return -EINVAL;
@@ -254,6 +259,32 @@ static bool gip_headset_copy_capture(struct gip_headset_stream *stream,
 	return gip_headset_advance_pointer(stream, len, buf_size);
 }
 
+/*
+ * Some wireless gamepads don't count the audio of their headset jack as
+ * activity, and turn themselves off while it's playing. Client 0 is a
+ * standalone headset, which isn't known to need this.
+ */
+static void gip_headset_keep_awake(struct gip_headset *headset)
+{
+	struct gip_client *client = headset->client;
+	u64 now;
+
+	if (!client->id || !client->adapter->ops->set_encryption_key)
+		return;
+
+	if (!READ_ONCE(headset->playback.substream) &&
+	    !READ_ONCE(headset->capture.substream))
+		return;
+
+	now = get_jiffies_64();
+	if (time_before64(now, headset->keep_awake))
+		return;
+
+	/* there are many more tries before the device turns itself off */
+	headset->keep_awake = now + GIP_HS_KEEP_AWAKE_INTERVAL;
+	gip_reset_idle_timer(client);
+}
+
 static enum hrtimer_restart gip_headset_send_samples(struct hrtimer *timer)
 {
 	struct gip_headset *headset = container_of(timer, typeof(*headset),
@@ -283,6 +314,9 @@ static enum hrtimer_restart gip_headset_send_samples(struct hrtimer *timer)
 		err = gip_send_audio_samples(headset->client, headset->buffer);
 		if (err && err != -ENOSPC)
 			return HRTIMER_NORESTART;
+
+		if (!err)
+			gip_headset_keep_awake(headset);
 	}
 
 	hrtimer_forward_now(timer, ms_to_ktime(GIP_AUDIO_INTERVAL));

@@ -32,6 +32,7 @@ enum gip_battery_level {
 enum gip_power_mode {
 	GIP_PWR_ON = 0x00,
 	GIP_PWR_SLEEP = 0x01,
+	GIP_PWR_FULL = 0x03,
 	GIP_PWR_OFF = 0x04,
 	GIP_PWR_RESET = 0x07,
 };
@@ -128,6 +129,7 @@ struct gip_client;
 struct gip_adapter;
 
 int gip_set_power_mode(struct gip_client *client, enum gip_power_mode mode);
+int gip_reset_idle_timer(struct gip_client *client);
 int gip_send_authenticate(struct gip_client *client, void *pkt, u32 len,
 			  bool acknowledge);
 int gip_suggest_audio_format(struct gip_client *client,

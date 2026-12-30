@@ -23,6 +23,8 @@
 
 #define GIP_CHUNK_BUF_MAX_LENGTH 0xffff
 
+#define GIP_AUD_CHAT_CENTERED 50
+
 #define GIP_BATT_LEVEL GENMASK(1, 0)
 #define GIP_BATT_TYPE GENMASK(3, 2)
 #define GIP_STATUS_CONNECTED BIT(7)
@@ -1545,6 +1547,7 @@ static int gip_handle_pkt_audio_volume_chat(struct gip_client *client,
 
 	if (client->drv && client->drv->ops.audio_volume)
 		err = client->drv->ops.audio_volume(client, pkt->in, pkt->out,
+						    GIP_AUD_CHAT_CENTERED,
 						    pkt->mute == GIP_AUD_VOLUME_MIC_MUTED);
 
 	up(&client->drv_lock);
@@ -1603,14 +1606,15 @@ static int gip_handle_pkt_audio_volume(struct gip_client *client,
 	if (len != sizeof(*pkt))
 		return -EINVAL;
 
-	gip_dbg(client, "%s: mute=0x%02x in=%u out=%u\n", __func__,
-		pkt->mute, pkt->in, pkt->out);
+	gip_dbg(client, "%s: mute=0x%02x in=%u out=%u chat=%u\n", __func__,
+		pkt->mute, pkt->in, pkt->out, pkt->chat);
 
 	if (down_trylock(&client->drv_lock))
 		return gip_drop_busy_pkt(client, __func__);
 
 	if (client->drv && client->drv->ops.audio_volume)
 		err = client->drv->ops.audio_volume(client, pkt->in, pkt->out,
+						    pkt->chat,
 						    pkt->mute == GIP_AUD_VOLUME_MIC_MUTED);
 
 	up(&client->drv_lock);

@@ -29,6 +29,10 @@
 /* product ID for the chat headset */
 #define GIP_HS_PID_CHAT 0x0111
 
+/* range of the game/chat balance dial */
+#define GIP_HS_BALANCE_CENTER 50
+#define GIP_HS_BALANCE_MAX 100
+
 #define GIP_HS_MAX_RETRIES 6
 #define GIP_HS_CONFIG_DELAY msecs_to_jiffies(10)
 #define GIP_HS_POWER_ON_DELAY msecs_to_jiffies(250)
@@ -74,6 +78,11 @@ struct gip_headset {
 	bool mic_muted;
 	struct snd_card *card;
 	struct snd_kcontrol *mute_ctl;
+
+	/* position of the game/chat balance dial */
+	u8 balance;
+	/* NULL for headsets without a dial */
+	struct snd_kcontrol *balance_ctl;
 
 	struct hrtimer timer;
 	struct hrtimer start_audio_timer;
@@ -355,10 +364,43 @@ static const struct snd_kcontrol_new gip_headset_mute_ctl = {
 	.get = gip_headset_mute_get,
 };
 
+static int gip_headset_balance_info(struct snd_kcontrol *kctl,
+				    struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	info->count = 1;
+	info->value.integer.min = 0;
+	info->value.integer.max = GIP_HS_BALANCE_MAX;
+
+	return 0;
+}
+
+static int gip_headset_balance_get(struct snd_kcontrol *kctl,
+				   struct snd_ctl_elem_value *val)
+{
+	struct gip_headset *headset = snd_kcontrol_chip(kctl);
+
+	val->value.integer.value[0] = READ_ONCE(headset->balance);
+
+	return 0;
+}
+
+/*
+ * Read-only: the balance is set by the dial on the headset, which leaves
+ * mixing to the host. 0 is only game audio, the maximum is only chat.
+ */
+static const struct snd_kcontrol_new gip_headset_balance_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "Game Chat Balance",
+	.access = SNDRV_CTL_ELEM_ACCESS_READ,
+	.info = gip_headset_balance_info,
+	.get = gip_headset_balance_get,
+};
+
 static int gip_headset_init_pcm(struct gip_headset *headset)
 {
 	struct snd_card *card;
-	struct snd_kcontrol *kctl;
+	struct snd_kcontrol *kctl, *balance_ctl = NULL;
 	struct snd_pcm *pcm;
 	int err;
 
@@ -401,6 +443,19 @@ static int gip_headset_init_pcm(struct gip_headset *headset)
 	if (err)
 		goto err_free_card;
 
+	/* only standalone headsets have a dial */
+	if (!headset->client->id && !headset->chat_headset) {
+		balance_ctl = snd_ctl_new1(&gip_headset_balance_ctl, headset);
+		if (!balance_ctl) {
+			err = -ENOMEM;
+			goto err_free_card;
+		}
+
+		err = snd_ctl_add(card, balance_ctl);
+		if (err)
+			goto err_free_card;
+	}
+
 	err = snd_card_register(card);
 	if (err)
 		goto err_free_card;
@@ -408,6 +463,7 @@ static int gip_headset_init_pcm(struct gip_headset *headset)
 	/* publish only once the card can no longer be freed on error */
 	headset->card = card;
 	smp_store_release(&headset->mute_ctl, kctl);
+	smp_store_release(&headset->balance_ctl, balance_ctl);
 
 	return 0;
 
@@ -595,7 +651,7 @@ static int gip_headset_op_audio_ready(struct gip_client *client)
 }
 
 static int gip_headset_op_audio_volume(struct gip_client *client,
-				       u8 in, u8 out, bool mic_muted)
+				       u8 in, u8 out, u8 chat, bool mic_muted)
 {
 	struct gip_headset *headset = dev_get_drvdata(&client->dev);
 	struct snd_kcontrol *kctl;
@@ -608,6 +664,17 @@ static int gip_headset_op_audio_volume(struct gip_client *client,
 		WRITE_ONCE(headset->mic_muted, mic_muted);
 
 		kctl = smp_load_acquire(&headset->mute_ctl);
+		if (kctl)
+			snd_ctl_notify(headset->card,
+				       SNDRV_CTL_EVENT_MASK_VALUE, &kctl->id);
+	}
+
+	/* report dial changes, so that userspace can mix game and chat audio */
+	chat = min_t(u8, chat, GIP_HS_BALANCE_MAX);
+	if (READ_ONCE(headset->balance) != chat) {
+		WRITE_ONCE(headset->balance, chat);
+
+		kctl = smp_load_acquire(&headset->balance_ctl);
 		if (kctl)
 			snd_ctl_notify(headset->card,
 				       SNDRV_CTL_EVENT_MASK_VALUE, &kctl->id);
@@ -660,6 +727,7 @@ static int gip_headset_probe(struct gip_client *client)
 	kref_init(&headset->kref);
 	get_device(&client->dev);
 	headset->client = client;
+	headset->balance = GIP_HS_BALANCE_CENTER;
 
 	err = devm_add_action_or_reset(&client->dev, gip_headset_put, headset);
 	if (err)

@@ -49,6 +49,7 @@ Always update your Xbox devices to the latest firmware version!
 - [x] Battery reporting (`UPower` integration)
 - [x] LED control (using `/sys/class/leds`)
 - [x] Audio capture/playback (through `ALSA`)
+- [x] Reporting the game/chat dial of headsets (`Game Chat Balance` control in `ALSA`)
 - [x] Power management (suspend/resume and remote/wireless wakeup)
 
 ## Supported devices

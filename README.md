@@ -116,12 +116,12 @@ is a firmware setup option. After waking, the dongle is re-probed and the contro
 
 Known limits:
 
-- The channel is fixed, and channel 153 is the default. Set a different one with the `channel` module parameter. Unlike
-  Microsoft's firmware, the module doesn't look for a quiet channel. Only channel 153 has been tested since the timing
-  fixes, and channels 36 and 40 dropped controllers before them.
+- The module uses the channel the dongle has the most transmit power on, preferring 5 GHz, and stays on it: it doesn't
+  look for a quiet channel. If yours is busy, set another one with the `channel` module parameter. The channel in use is
+  in `/sys/module/xone_mtnet/parameters/active_channel`.
 - Your country has to allow transmitting on the channel. While none is set (`country 00` in `iw reg get`), no 5 GHz
-  channel does, and controllers can't connect; the kernel log then says that transmitting isn't allowed. Set your
-  country with `sudo iw reg set <country code>`, or use another channel.
+  channel does, so the module uses 2.4 GHz, which is untested. Set your country with `sudo iw reg set <country code>`
+  and replug the dongle. If you set a channel that isn't allowed, the kernel log says so.
 - More than one dongle isn't supported.
 - The built-in dongles (`045e:02f9`, `045e:091e`) are untested with `xone_mtnet`.
 - Waking takes up to about 10 seconds longer than the controller's normal connection time, because the dongle checks

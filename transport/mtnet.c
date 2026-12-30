@@ -13,8 +13,9 @@
  * monitor interface.
  *
  * Userspace puts the interface in monitor mode, with the dongle's own MAC
- * address, and sets the channel given by the channel parameter. This module
- * attaches when that interface comes up. See install/mtnet/.
+ * address. This module attaches when that interface comes up, and picks the
+ * channel, which userspace then reads from the active_channel parameter and sets
+ * on the interface. See install/mtnet/.
  *
  * This module polls the dongle's button and drives its LED, through vendor USB
  * requests alongside mt76x2u. Pressing the button starts pairing, as does writing
@@ -137,9 +138,13 @@
 #define MTNET_CCMP_MIC_LEN 8
 #define MTNET_KEY_LEN 16
 
-static int channel = 153;
+static int channel;
 module_param(channel, int, 0444);
-MODULE_PARM_DESC(channel, "Channel userspace must set on the interface, announced in the beacon");
+MODULE_PARM_DESC(channel, "Channel to use (0 = the one the dongle has the most transmit power on)");
+
+static int active_channel;
+module_param(active_channel, int, 0444);
+MODULE_PARM_DESC(active_channel, "Channel in use, which userspace must set on the interface (read only)");
 
 static bool pairing;
 module_param(pairing, bool, 0644);
@@ -305,7 +310,7 @@ static void mtnet_beacon_body(u8 *body, u64 timestamp)
 	ie[9] = 0xa5;
 	ie[10] = 0x30;
 	ie[11] = 0x99;
-	ie[12] = channel;
+	ie[12] = active_channel;
 }
 
 static enum hrtimer_restart mtnet_beacon(struct hrtimer *timer)
@@ -1137,31 +1142,137 @@ static void mtnet_button(struct work_struct *work)
 /*
  * mac80211 silently drops frames sent on a channel that doesn't allow
  * initiating radiation, such as every 5 GHz channel while no country is set.
- * Controllers then can't connect, with nothing to show why, so log it. Checked
- * repeatedly, as the country is often set only once Wi-Fi connects.
+ */
+static bool mtnet_channel_allowed(int ch)
+{
+	struct wiphy *wiphy = mtnet.ndev->ieee80211_ptr->wiphy;
+	enum nl80211_band band = ch > 14 ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ;
+	struct cfg80211_chan_def chandef;
+	struct ieee80211_channel *chan;
+
+	chan = ieee80211_get_channel(wiphy, ieee80211_channel_to_frequency(ch, band));
+	if (!chan)
+		return false;
+	cfg80211_chandef_create(&chandef, chan, NL80211_CHAN_HT20);
+	return cfg80211_reg_can_beacon(wiphy, &chandef, NL80211_IFTYPE_MONITOR);
+}
+
+/*
+ * Controllers can't connect on a channel that isn't allowed, with nothing to show
+ * why, so log it. Checked repeatedly, as the country is often set only once Wi-Fi
+ * connects.
  */
 static void mtnet_check_channel(void)
 {
-	struct wiphy *wiphy = mtnet.ndev->ieee80211_ptr->wiphy;
-	enum nl80211_band band = channel > 14 ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ;
-	struct cfg80211_chan_def chandef;
-	struct ieee80211_channel *chan;
-	bool blocked = true;
+	bool blocked = !mtnet_channel_allowed(active_channel);
 
-	chan = ieee80211_get_channel(wiphy, ieee80211_channel_to_frequency(channel, band));
-	if (chan) {
-		cfg80211_chandef_create(&chandef, chan, NL80211_CHAN_HT20);
-		blocked = !cfg80211_reg_can_beacon(wiphy, &chandef, NL80211_IFTYPE_MONITOR);
-	}
 	if (blocked == mtnet.tx_blocked)
 		return;
 	mtnet.tx_blocked = blocked;
 	if (blocked)
 		netdev_warn(mtnet.ndev,
 			    "transmitting on channel %d isn't allowed, so controllers can't connect: set your country (iw reg set) or another channel\n",
-			    channel);
+			    active_channel);
 	else
-		netdev_info(mtnet.ndev, "transmitting on channel %d is allowed now\n", channel);
+		netdev_info(mtnet.ndev, "transmitting on channel %d is allowed now\n",
+			    active_channel);
+}
+
+#define MTNET_REG_EFUSE_CTRL 0x0024
+#define MTNET_REG_EFUSE_DATA 0x0028
+#define MTNET_EFUSE_CTRL_AOUT GENMASK(5, 0)
+#define MTNET_EFUSE_CTRL_MODE GENMASK(7, 6)
+#define MTNET_EFUSE_CTRL_AIN GENMASK(25, 16)
+#define MTNET_EFUSE_CTRL_KICK BIT(30)
+#define MTNET_EFUSE_BLOCK_LEN 16
+
+/* Reads one 16-byte block, as mt76x02_efuse_read() does */
+static int mtnet_efuse_read(u16 addr, u8 *data)
+{
+	int i, err;
+	u32 val;
+
+	err = mtnet_reg_rmw(MTNET_REG_EFUSE_CTRL, MTNET_EFUSE_CTRL_AIN | MTNET_EFUSE_CTRL_MODE,
+			    FIELD_PREP(MTNET_EFUSE_CTRL_AIN, addr) | MTNET_EFUSE_CTRL_KICK);
+	for (i = 0; !err; i++) {
+		err = mtnet_reg_read(MTNET_REG_EFUSE_CTRL, &val);
+		if (err || !(val & MTNET_EFUSE_CTRL_KICK))
+			break;
+		if (i == 20)
+			return -ETIMEDOUT;
+		usleep_range(500, 1000);
+	}
+	if (err)
+		return err;
+	/* The block was never written */
+	if ((val & MTNET_EFUSE_CTRL_AOUT) == MTNET_EFUSE_CTRL_AOUT)
+		return -ENODATA;
+	for (i = 0; i < MTNET_EFUSE_BLOCK_LEN; i += 4) {
+		err = mtnet_reg_read(MTNET_REG_EFUSE_DATA + i, &val);
+		if (err)
+			return err;
+		put_unaligned_le32(val, data + i);
+	}
+	return 0;
+}
+
+/* Used if the dongle's transmit power can't be read */
+#define MTNET_DEFAULT_CHANNEL 153
+
+/*
+ * Picks the first channel with the highest transmit power in the EFUSE (chain 0),
+ * preferring 5 GHz, from the same channels and in the same way as xone_dongle.
+ * Channels that don't allow transmitting are only picked if none do.
+ */
+static int mtnet_pick_channel(void)
+{
+	/* Where each channel's group has its power, and the channel's offset to it */
+	static const struct {
+		u8 channel, power, offset;
+	} table[] = {
+		{ 1, 0x58, 0x59 }, { 6, 0x58, 0x5a }, { 11, 0x58, 0x5b },
+		{ 36, 0x69, 0x6a }, { 40, 0x69, 0x6a }, { 44, 0x69, 0x6b }, { 48, 0x69, 0x6b },
+		{ 149, 0x7d, 0x7e }, { 153, 0x7d, 0x7e }, { 157, 0x7d, 0x7f },
+		{ 161, 0x7d, 0x7f }, { 165, 0x7d, 0x7f },
+	};
+	int i, err, best = MTNET_DEFAULT_CHANNEL, best_power = 0;
+	bool best_allowed = false, best_5ghz = false;
+	u8 efuse[3 * MTNET_EFUSE_BLOCK_LEN];
+
+	for (i = 0; i < 3; i++) {
+		err = mtnet_efuse_read(0x50 + i * MTNET_EFUSE_BLOCK_LEN,
+				       efuse + i * MTNET_EFUSE_BLOCK_LEN);
+		if (err) {
+			netdev_warn(mtnet.ndev, "can't read the transmit power: %d\n", err);
+			return best;
+		}
+	}
+
+	for (i = 0; i < ARRAY_SIZE(table); i++) {
+		int ch = table[i].channel, power = efuse[table[i].power - 0x50];
+		u8 offset = efuse[table[i].offset - 0x50];
+		bool allowed = mtnet_channel_allowed(ch), is_5ghz = ch > 14;
+
+		if (!power || power == 0xff)
+			continue;
+		/* In 0.5 dB steps: bit 7 enables the offset, bit 6 is set if it's positive */
+		if (offset != 0xff && offset & BIT(7))
+			power += offset & BIT(6) ? offset & GENMASK(5, 0) :
+						   -(int)(offset & GENMASK(5, 0));
+		netdev_dbg(mtnet.ndev, "channel %d: power %d%s\n", ch, power,
+			   allowed ? "" : ", not allowed");
+		if (allowed != best_allowed) {
+			if (!allowed)
+				continue;
+		} else if (is_5ghz == best_5ghz && power <= best_power) {
+			continue;
+		}
+		best = ch;
+		best_power = power;
+		best_allowed = allowed;
+		best_5ghz = is_5ghz;
+	}
+	return best;
 }
 
 /* Replaces the lost-client event Microsoft's firmware sends */
@@ -2008,6 +2119,7 @@ static void mtnet_start(struct net_device *dev)
 	 * -110 until the dongle was replugged.
 	 */
 	mtnet_release_rom_semaphore();
+	active_channel = channel ? channel : mtnet_pick_channel();
 	WRITE_ONCE(mtnet.intf, to_usb_interface(dev->dev.parent));
 	WRITE_ONCE(mtnet.running, true);
 	WRITE_ONCE(mtnet.reprobing, false);
@@ -2020,7 +2132,7 @@ static void mtnet_start(struct net_device *dev)
 	queue_delayed_work(mtnet.wq, &mtnet.timeout_work, HZ);
 	queue_delayed_work(mtnet.txwq, &mtnet.keepalive_work, msecs_to_jiffies(MTNET_KEEPALIVE_MS));
 	queue_delayed_work(mtnet.wq, &mtnet.button_work, 0);
-	netdev_info(dev, "Xbox wireless transport on channel %d\n", channel);
+	netdev_info(dev, "Xbox wireless transport on channel %d\n", active_channel);
 }
 
 static void mtnet_stop(void)

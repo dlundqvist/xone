@@ -79,6 +79,10 @@ static char override_mac[ETH_ALEN] = { 0 };
 module_param_array(override_mac, byte, NULL, 0444);
 MODULE_PARM_DESC(override_mac, "Override MAC address (6 bytes), helps deconflict counterfeit adapters");
 
+static ushort channel_param;
+module_param_named(channel, channel_param, ushort, 0444);
+MODULE_PARM_DESC(channel, "Wireless channel to use instead of the one picked by transmit power, also while pairing (0 = automatic). Valid: 1, 6, 11, 36, 40, 44, 48, 149, 153, 157, 161, 165");
+
 static int xone_mt76_read_register(struct xone_mt76 *mt, u32 addr, u32 *val)
 {
 	u8 req = MT_VEND_MULTI_READ;
@@ -917,6 +921,7 @@ static int xone_mt76_evaluate_channels(struct xone_mt76 *mt)
 	int i, err, pow = 0;
 
 	mt->channel = NULL;
+	mt->channel_fixed = false;
 
 	memcpy(mt->channels, xone_mt76_channels, sizeof(xone_mt76_channels));
 
@@ -952,6 +957,26 @@ static int xone_mt76_evaluate_channels(struct xone_mt76 *mt)
 
 	if (mt->channel == NULL)
 		mt->channel = chan;
+
+	if (channel_param) {
+		for (i = 0; i < XONE_MT_NUM_CHANNELS; i++) {
+			if (mt->channels[i].index == channel_param)
+				break;
+		}
+
+		if (i == XONE_MT_NUM_CHANNELS)
+			dev_warn(mt->dev, "channel %u is not supported, using %u\n",
+				 channel_param, mt->channel->index);
+		else if (!mt->channels[i].power)
+			dev_warn(mt->dev, "channel %u has no transmit power set, using %u\n",
+				 channel_param, mt->channel->index);
+		else {
+			mt->channel = &mt->channels[i];
+			mt->channel_fixed = true;
+			dev_info(mt->dev, "using channel %u (module parameter)\n",
+				 channel_param);
+		}
+	}
 
 	return 0;
 }

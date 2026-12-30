@@ -5,6 +5,16 @@
 # all wired controllers. To go back, install again without --mtnet.
 set -eu
 
+case "${1:-}" in
+    ''|--dongle-only)
+        ;;
+    *)
+        echo "Unknown option: $1" >&2
+        echo "Usage: $0 [--dongle-only]" >&2
+        exit 1
+        ;;
+esac
+
 if [ "$(id -u)" -ne 0 ]; then
     echo 'This script must be run as root!' >&2
     exit 1

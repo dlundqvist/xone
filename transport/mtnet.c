@@ -937,6 +937,10 @@ static int mtnet_rx(struct sk_buff *skb, struct net_device *dev, struct packet_t
 
 	if (!READ_ONCE(mtnet.running))
 		goto drop;
+	/* Frames are decrypted in place, so not in a buffer that a capture also gets */
+	skb = skb_share_check(skb, GFP_ATOMIC);
+	if (!skb)
+		return NET_RX_DROP;
 	skb = xone_skb_unshare(skb, GFP_ATOMIC);
 	if (!skb)
 		return NET_RX_DROP;
@@ -1393,8 +1397,8 @@ static bool mtnet_is_dongle_monitor(struct net_device *dev)
 #define MTNET_VWOW_TRAFFIC 3
 #define MTNET_VWOW_WAKEUP 4
 #define MTNET_VWOW_ALWAYS 7
-#define MTNET_VWOW_TO_HOST 0
-#define MTNET_VWOW_TO_ANDES 1
+/* As xone_dongle's XONE_MT_WOW_TO_HOST. 0 routes to the firmware: the radio goes silent */
+#define MTNET_VWOW_TO_HOST 1
 #define MTNET_VWOW_BY_USB 1
 #define MTNET_VWOW_MASK_CFG 1
 #define MTNET_VWOW_INFRA_CFG 3
@@ -1478,8 +1482,8 @@ static int mtnet_vwow_param(u32 param, u32 value)
 /*
  * The wake-on-wireless sequence derived from MediaTek's GPL MT7612U driver
  * (RT28xxAndesWOWEnable, CMD_WOW_FEATURE {u32 param, u32 value} and
- * CMD_WOW_CONFIG {u32 type, ...}). TO_ANDES is the working traffic routing on
- * this firmware; TO_HOST silences the radio. Feature 7 ("always trigger")
+ * CMD_WOW_CONFIG {u32 type, ...}). TO_HOST is the working traffic routing on
+ * this firmware; 0 (to the firmware) silences the radio. Feature 7 ("always trigger")
  * keeps it listening through an idle period.
  */
 static int mtnet_vwow_arm(void)
@@ -1498,10 +1502,12 @@ static int mtnet_vwow_arm(void)
 	put_unaligned_le32(1, infra + 16);
 
 	/* Start from wake off, in case an earlier cycle left it half armed */
-	mtnet_vwow_param(MTNET_VWOW_ENABLE, 0);
-	mtnet_vwow_param(MTNET_VWOW_TRAFFIC, MTNET_VWOW_TO_ANDES);
+	err = mtnet_vwow_param(MTNET_VWOW_ENABLE, 0);
+	if (!err)
+		err = mtnet_vwow_param(MTNET_VWOW_TRAFFIC, MTNET_VWOW_TO_HOST);
 	usleep_range(1000, 2000);
-	err = mtnet_vwow_param(MTNET_VWOW_ENABLE, 1);
+	if (!err)
+		err = mtnet_vwow_param(MTNET_VWOW_ENABLE, 1);
 	usleep_range(1000, 2000);
 	if (!err)
 		err = mtnet_mcu_send(MTNET_MCU_CMD_WOW_CONFIG, mask, sizeof(mask));
@@ -1516,7 +1522,7 @@ static int mtnet_vwow_arm(void)
 		err = mtnet_vwow_param(MTNET_VWOW_ALWAYS, 1);
 	usleep_range(1000, 2000);
 	if (!err)
-		err = mtnet_vwow_param(MTNET_VWOW_TRAFFIC, MTNET_VWOW_TO_ANDES);
+		err = mtnet_vwow_param(MTNET_VWOW_TRAFFIC, MTNET_VWOW_TO_HOST);
 	return err;
 }
 
@@ -1818,7 +1824,7 @@ static int mtnet_wow_arm(void)
 static void mtnet_wow_disarm(void)
 {
 	mtnet_vwow_param(MTNET_VWOW_ENABLE, 0);
-	mtnet_vwow_param(MTNET_VWOW_TRAFFIC, MTNET_VWOW_TO_ANDES);
+	mtnet_vwow_param(MTNET_VWOW_TRAFFIC, MTNET_VWOW_TO_HOST);
 	if (mtnet.saved_rx_filter)
 		mtnet_reg_write(MTNET_REG_RX_FILTR_CFG, mtnet.saved_rx_filter);
 	mtnet_reg_rmw(MTNET_REG_BEACON_TIME_CFG, BIT(16) | BIT(19) | BIT(20), 0);
@@ -2217,6 +2223,7 @@ static int __init mtnet_init(void)
 	INIT_WORK(&mtnet.poweroff_work, mtnet_power_off_clients);
 	mtnet.ptype.type = htons(ETH_P_ALL);
 	mtnet.ptype.func = mtnet_rx;
+	mtnet.ptype.ignore_outgoing = true;
 	register_pm_notifier(&mtnet_pm_nb);
 	/* Also reports interfaces that are already up */
 	err = register_netdevice_notifier(&mtnet_nb);

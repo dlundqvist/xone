@@ -36,7 +36,6 @@
 #include <linux/if_ether.h>
 #include <linux/if_arp.h>
 #include <linux/usb.h>
-#include <linux/unaligned.h>
 #include <linux/ktime.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
@@ -55,9 +54,13 @@
 #include <net/ieee80211_radiotap.h>
 #include <net/cfg80211.h>
 
-#include "../bus/bus.h"
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+#include <linux/unaligned.h>
+#else
+#include <asm/unaligned.h>
+#endif
 
-#include <linux/version.h>
+#include "../bus/bus.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
 #define xone_skb_unshare skb_unclone_full

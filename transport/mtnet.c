@@ -1347,8 +1347,13 @@ static const struct usb_device_id mtnet_id_table[] = {
 	{ USB_DEVICE(0x045e, 0x091e) }, /* built-in dongle (Surface Book 2) */
 	{ },
 };
-/* Loads this module alongside mt76x2u. It doesn't bind to the device itself. */
+/*
+ * Loads this module alongside mt76x2u. It doesn't bind to the device itself. Not
+ * needed when xone_dongle is the default; the setup script loads it otherwise.
+ */
+#ifdef XONE_MTNET_DEFAULT
 MODULE_DEVICE_TABLE(usb, mtnet_id_table);
+#endif
 
 static bool mtnet_is_dongle_monitor(struct net_device *dev)
 {

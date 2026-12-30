@@ -49,7 +49,7 @@ Always update your Xbox devices to the latest firmware version!
 - [x] Battery reporting (`UPower` integration)
 - [x] LED control (using `/sys/class/leds`)
 - [x] Audio capture/playback (through `ALSA`)
-- [x] Power management (suspend/resume, and remote wakeup over USB)
+- [x] Power management (suspend/resume and remote/wireless wakeup)
 
 ## Supported devices
 
@@ -70,16 +70,31 @@ Always update your Xbox devices to the latest firmware version!
 - [x] Xbox One Chatpad
 - [ ] Third party racing wheels (Thrustmaster, Logitech, etc.)
 
-## Wireless dongle
+## Wireless dongle without Microsoft's firmware
 
-The Xbox Wireless Dongles, old (`045e:02e6`) and new (`045e:02fe`), and the ones built into some laptops (`045e:02f9`
-in some ASUS and Lenovo laptops, `045e:091e` in the Surface Book 2), run on the kernel's `mt76x2u` driver and Mediatek's
-firmware from `linux-firmware`, through the `xone_mtnet` module. No firmware from Microsoft is needed. `make install`
-sets this up, and the dongle is ready once it's replugged (or, for a built-in dongle, after a reboot).
+By default, `xone_dongle` runs the wireless dongles on Microsoft's firmware. Alternatively, all of them, old (`045e:02e6`)
+and new (`045e:02fe`), and the ones built into some laptops (`045e:02f9` in some ASUS and Lenovo laptops, `045e:091e` in
+the Surface Book 2), can run on the kernel's `mt76x2u` driver and Mediatek's firmware from `linux-firmware`, through the
+`xone_mtnet` module. That needs no firmware from Microsoft, and connected controllers can wake the computer. It's newer
+and less tested. To use it, install `iw`, and then `xone` with `XONE_MTNET=1`:
 
-`mt76x2u` doesn't list the built-in dongles, so the udev rule adds their IDs to it. They haven't been tested with
-`xone_mtnet` yet; if one doesn't work, run it on Microsoft's firmware instead (see *Using Microsoft's firmware for
-the built-in dongles*).
+```
+sudo make install XONE_MTNET=1
+```
+
+This works with `install-dongle` and `install-debug` too. Replug the dongle afterwards, or reboot for a built-in one. To
+go back, install again without `XONE_MTNET=1`.
+
+`XONE_MTNET=1` makes `xone_dongle` leave the dongles alone unless its `ms_firmware` module parameter is set. Packages can
+pass it to the module build, and have to install `xone-mtnet-setup`, `70-xone-mtnet.rules` and `modprobe.conf` from
+`install/mtnet` as well, instead of `install/modprobe.conf`, which blacklists `mt76x2u`. To use Microsoft's firmware with
+such a build, download it with `install/firmware.sh`, create `/etc/modprobe.d/xone-ms-firmware.conf` with these lines, and
+reboot:
+
+```
+options xone_dongle ms_firmware=1
+blacklist mt76x2u
+```
 
 The dongle's button and LED work as usual: press the button to start pairing, and the LED blinks while pairing, stays
 on while a controller is connected, and is off otherwise.
@@ -104,9 +119,6 @@ echo 30 | sudo tee /sys/module/xone_mtnet/parameters/idle_timeout
 echo 'options xone_mtnet idle_poweroff=N' | sudo tee /etc/modprobe.d/xone-mtnet-idle.conf
 ```
 
-These work under kernel lockdown and enforced module signatures too (such as Nobara's EAC kernel): they're ordinary
-module parameters of the signed module.
-
 ### Wake on wireless
 
 With `xone_mtnet`, turning on a paired controller wakes the computer from suspend (the `wake` module parameter, on by
@@ -129,23 +141,6 @@ Known limits:
 - Wake on wireless relies on a small patch to Mediatek's firmware in the dongle's memory that is specific to the
   firmware build in `linux-firmware`.
 - Only the Xbox One S (1708) and Elite Series 1 controllers have been tested. Wireless headset audio is untested.
-
-### Using Microsoft's firmware for the built-in dongles
-
-The `xone_dongle` module can still drive the built-in dongles (`045e:02f9`, `045e:091e`) with Microsoft's firmware.
-The firmware can't be redistributed, so it's downloaded from Microsoft, under Microsoft's Terms of Use, and needs
-`curl` and `bsdtar`. Then set `xone_dongle.ms_firmware=1` and reboot:
-
-```shell
-sudo ./install/firmware.sh
-echo 'options xone_dongle ms_firmware=1' | sudo tee /etc/modprobe.d/xone-dongle-ms-firmware.conf
-```
-
-Remove that file and reboot to go back to `xone_mtnet`. The old and new dongles (`045e:02e6` and `045e:02fe`) always
-use `xone_mtnet`; `xone_dongle` no longer claims them.
-
-> [!TIP]
-> The `xone-dongle.fw_override=0x0000` module parameter can be used to load a different firmware file than the one selected automatically by the driver. The value is the USB PID contained in the fw file eg. `xone_dongle_02e6.bin`
 
 ## Releases
 
@@ -212,7 +207,9 @@ The second `insmod` fails if a test fails.
 - Linux (kernel 6.5+ and headers)
 - git, make and a C compiler
 - DKMS
-- iw (to set up the wireless dongle)
+- curl (for firmware download)
+- bsdtar (for firmware extraction)
+- iw (only for `XONE_MTNET=1`, see *Wireless dongle without Microsoft's firmware*)
 - For SecureBoot-enabled systems see [SecureBoot dkms guide](https://github.com/dell/dkms#secure-boot)
 
 ### Guide
@@ -232,10 +229,18 @@ cd xone
 sudo make install
 ```
 
-Use `install-debug` instead of `install` to enable debug logging, or `install-dongle` to skip `xone_wired` and leave
-the in-tree `xpad` driver in charge of all wired controllers.
+This also downloads the firmware for the wireless dongle. Use `install-debug` instead of `install` to enable debug
+logging, or `install-dongle` to skip `xone_wired` and leave the in-tree `xpad` driver in charge of all wired controllers.
 
-4. Plug in your Xbox devices.
+4. Only if you ran `install.sh` directly instead of using `make`, download the firmware for the wireless dongle:
+
+```
+sudo install/firmware.sh
+```
+> [!NOTE]
+> The `--skip-disclaimer` flag might be useful for scripting purposes.
+
+5. Plug in your Xbox devices.
 
 ### Updating
 
@@ -290,9 +295,9 @@ Xbox One controllers, so `xone_wired` has to be loaded before it. `install/modpr
 is part of your initramfs, regenerate it after installing `xone`, and make sure that it also includes `xone_wired` and
 the installed modprobe configuration.
 
-If you only use the Xbox Wireless Dongle, install with `sudo make install-dongle` (`./install.sh --dongle-only` and then
-`./install/mtnet/install.sh --dongle-only`, or build with `XONE_WIRED=0` and use `install/modprobe-dongle.conf`).
-That omits `xone_wired` and leaves the in-tree `xpad` driver enabled for both Xbox 360 and wired Xbox One controllers.
+If you only use the Xbox Wireless Dongle, install with `sudo make install-dongle` (`./install.sh --dongle-only`, or
+build with `XONE_WIRED=0` and use `install/modprobe-dongle.conf`). That omits `xone_wired` and leaves the in-tree
+`xpad` driver enabled for both Xbox 360 and wired Xbox One controllers.
 
 ## Wireless pairing
 
@@ -331,22 +336,21 @@ The brightness goes from `0` to `50`, and the modes are `0` (off), `1` (on), `2`
 The pairing mode of the dongle can be queried via `sysfs`:
 
 ```
-cat /sys/module/xone_mtnet/parameters/pairing
+cat /sys/bus/usb/drivers/xone-dongle/*/pairing
 ```
 
-You can enable (`1`) or disable (`0`) the pairing using the following command. Pairing mode ends by itself after 60
-seconds or when a controller pairs.
+You can enable (`1`) or disable (`0`) the pairing using the following command:
 
 ```
-echo 1 | sudo tee /sys/module/xone_mtnet/parameters/pairing
+echo 1 | sudo tee /sys/bus/usb/drivers/xone-dongle/*/pairing
 ```
 
-With Microsoft's firmware, use `/sys/bus/usb/drivers/xone-dongle/*/pairing` instead.
+With `xone_mtnet`, use `/sys/module/xone_mtnet/parameters/pairing` instead. Pairing mode ends by itself after 60 seconds
+or when a controller pairs.
 
 ### Number of active clients and forcing poweroff
 
-These are only available with Microsoft's firmware. With `xone_mtnet`, controllers are powered off automatically when
-idle and when the computer sleeps (see *Wireless dongle*).
+Not available with `xone_mtnet`.
 
 ```
 # show the number of connected controllers and their indices
@@ -419,8 +423,7 @@ If `xone` is not being loaded automatically you might have to reboot your system
 ### Error messages
 
 - `Direct firmware load for xone_dongle_02fe.bin failed with error -2` (the number depends on the dongle)
-    - A built-in dongle is set to use Microsoft's firmware, but it isn't installed. Download it (see *Using Microsoft's
-      firmware for the built-in dongles*).
+    - Download the firmware for the wireless dongle (see installation guide).
 
 ### Input issues
 

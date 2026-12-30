@@ -23,8 +23,13 @@ static ushort fw_override_pid;
 MODULE_PARM_DESC(fw_override, "Use firmware for the provided product ID instead of the one detected automatically");
 module_param_named(fw_override, fw_override_pid, ushort, 0600);
 
+/* built with XONE_MTNET=1, mt76x2u and xone_mtnet get the dongles instead */
+#ifdef XONE_MTNET_DEFAULT
 static bool ms_firmware;
-MODULE_PARM_DESC(ms_firmware, "Run the built-in dongles (045e:02f9, 045e:091e) on Microsoft's firmware instead of mt76x2u and xone_mtnet");
+#else
+static bool ms_firmware = true;
+#endif
+MODULE_PARM_DESC(ms_firmware, "Run the dongles on Microsoft's firmware, instead of leaving them to mt76x2u and xone_mtnet");
 module_param(ms_firmware, bool, 0644);
 
 #define XONE_DONGLE_NUM_IN_URBS 12
@@ -1878,7 +1883,7 @@ static int xone_dongle_probe(struct usb_interface *intf,
 	struct xone_dongle *dongle;
 	int err;
 
-	/* the built-in dongles run on mt76x2u and xone_mtnet unless asked not to */
+	/* leave the dongle to mt76x2u and xone_mtnet */
 	if (!ms_firmware)
 		return -ENODEV;
 
@@ -2276,16 +2281,8 @@ static int xone_dongle_reset_resume(struct usb_interface *intf)
 }
 
 static const struct usb_device_id xone_dongle_id_table[] = {
-	/*
-	 * The old (0x02e6) and new (0x02fe) dongles are handled by the in-kernel
-	 * mt76x2u driver plus the xone_mtnet transport, so they run on MediaTek's
-	 * own firmware (from linux-firmware) instead of Microsoft's blob. They are
-	 * deliberately not claimed here; mt76x2u is no longer blacklisted for them.
-	 *
-	 * The built-in dongles run on mt76x2u and xone_mtnet too, which udev binds
-	 * to them (mt76x2u doesn't list them). They stay in this table so that
-	 * xone_dongle.ms_firmware=1 can still run them on Microsoft's firmware.
-	 */
+	{ USB_DEVICE(0x045e, 0x02e6) }, /* old dongle */
+	{ USB_DEVICE(0x045e, 0x02fe) }, /* new dongle */
 	{ USB_DEVICE(0x045e, 0x02f9) }, /* built-in dongle (ASUS, Lenovo) */
 	{ USB_DEVICE(0x045e, 0x091e) }, /* built-in dongle (Surface Book 2) */
 	{ },

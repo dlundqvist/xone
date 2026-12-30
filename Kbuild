@@ -1,4 +1,7 @@
 XONE_WIRED ?= 1
+# 1: run the wireless dongles on mt76x2u and xone_mtnet by default, instead of on
+# xone_dongle and Microsoft's firmware. Needs the setup in install/mtnet/ too.
+XONE_MTNET ?= 0
 
 xone_gip-y := bus/bus.o bus/protocol.o auth/auth.o auth/crypto.o driver/common.o
 xone_wired-y := transport/wired.o
@@ -23,6 +26,11 @@ obj-m := xone_gip.o \
 
 ifeq ($(XONE_WIRED),1)
 obj-m += xone_wired.o
+endif
+
+ifeq ($(XONE_MTNET),1)
+CFLAGS_transport/dongle.o += -DXONE_MTNET_DEFAULT
+CFLAGS_transport/mtnet.o += -DXONE_MTNET_DEFAULT
 endif
 
 # only the protocol code and its tests, see tests/gip_test.c

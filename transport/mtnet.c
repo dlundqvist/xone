@@ -231,6 +231,8 @@ static struct {
 	u32 saved_rx_filter;
 	/* Set while the re-probe queued at resume hasn't brought the transport back */
 	bool reprobing;
+	/* The regulatory domain doesn't allow transmitting on the channel */
+	bool tx_blocked;
 	/* The dongle's interface: mt76x2u's callbacks are shared by all its devices */
 	struct usb_interface *intf;
 } mtnet;
@@ -1132,11 +1134,43 @@ static void mtnet_button(struct work_struct *work)
 	queue_delayed_work(mtnet.wq, &mtnet.button_work, msecs_to_jiffies(MTNET_BUTTON_MS));
 }
 
+/*
+ * mac80211 silently drops frames sent on a channel that doesn't allow
+ * initiating radiation, such as every 5 GHz channel while no country is set.
+ * Controllers then can't connect, with nothing to show why, so log it. Checked
+ * repeatedly, as the country is often set only once Wi-Fi connects.
+ */
+static void mtnet_check_channel(void)
+{
+	struct wiphy *wiphy = mtnet.ndev->ieee80211_ptr->wiphy;
+	enum nl80211_band band = channel > 14 ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ;
+	struct cfg80211_chan_def chandef;
+	struct ieee80211_channel *chan;
+	bool blocked = true;
+
+	chan = ieee80211_get_channel(wiphy, ieee80211_channel_to_frequency(channel, band));
+	if (chan) {
+		cfg80211_chandef_create(&chandef, chan, NL80211_CHAN_HT20);
+		blocked = !cfg80211_reg_can_beacon(wiphy, &chandef, NL80211_IFTYPE_MONITOR);
+	}
+	if (blocked == mtnet.tx_blocked)
+		return;
+	mtnet.tx_blocked = blocked;
+	if (blocked)
+		netdev_warn(mtnet.ndev,
+			    "transmitting on channel %d isn't allowed, so controllers can't connect: set your country (iw reg set) or another channel\n",
+			    channel);
+	else
+		netdev_info(mtnet.ndev, "transmitting on channel %d is allowed now\n", channel);
+}
+
 /* Replaces the lost-client event Microsoft's firmware sends */
 static void mtnet_timeout(struct work_struct *work)
 {
 	unsigned long flags;
 	int i;
+
+	mtnet_check_channel();
 
 	/* Nothing else ends pairing mode if no controller asks to pair */
 	if (!READ_ONCE(pairing))
@@ -1965,6 +1999,7 @@ static void mtnet_start(struct net_device *dev)
 	mtnet.button_down = false;
 	mtnet.wow_armed = false;
 	mtnet.gate_installed = false;
+	mtnet.tx_blocked = false;
 	mtnet.ptype.dev = dev;
 	WRITE_ONCE(mtnet.intf, to_usb_interface(dev->dev.parent));
 	WRITE_ONCE(mtnet.running, true);

@@ -73,6 +73,9 @@
 #define MTNET_BEACON_TU 100
 #define MTNET_BEACON_NS (MTNET_BEACON_TU * 1024 * NSEC_PER_USEC)
 #define MTNET_KEEPALIVE_MS 10
+/* Queued packets wait this long for a frame from the controller */
+#define MTNET_TXQ_WAIT_MS 100
+#define MTNET_TXQ_MAX 64
 #define MTNET_CLIENT_TIMEOUT_MS 10000
 #define MTNET_PAIRING_TIMEOUT_MS 60000
 #define MTNET_BUTTON_MS 50
@@ -177,6 +180,8 @@ struct mtnet_client {
 	unsigned int plain_frames;
 	struct crypto_aead *aead;
 	struct gip_adapter *adapter;
+	/* GIP packets waiting for the controller to be awake (see mtnet_submit_buffer) */
+	struct sk_buff_head txq;
 	/* Idle timeout: when the user last did something, and the last input report */
 	unsigned long last_input;
 	bool idle_off;
@@ -342,26 +347,6 @@ static void mtnet_send_null(const u8 *addr)
 	mtnet_xmit(skb);
 }
 
-static void mtnet_keepalive(struct work_struct *work)
-{
-	u8 addrs[MTNET_MAX_CLIENTS][ETH_ALEN];
-	unsigned long flags;
-	u64 now = ktime_get_ns();
-	int i, count = 0;
-
-	/* Only for clients that went quiet: the others get a reply to each frame */
-	spin_lock_irqsave(&mtnet.lock, flags);
-	for (i = 0; i < MTNET_MAX_CLIENTS; i++)
-		if (mtnet.clients[i] &&
-		    now - mtnet.clients[i]->last_reply_ns > 2 * MTNET_KEEPALIVE_MS * NSEC_PER_MSEC)
-			ether_addr_copy(addrs[count++], mtnet.clients[i]->address);
-	spin_unlock_irqrestore(&mtnet.lock, flags);
-
-	for (i = 0; i < count; i++)
-		mtnet_send_null(addrs[i]);
-	queue_delayed_work(mtnet.txwq, &mtnet.keepalive_work, msecs_to_jiffies(MTNET_KEEPALIVE_MS));
-}
-
 /* AAD and nonce as in IEEE 802.11 CCMP, for a QoS data frame with three addresses */
 static int mtnet_ccmp(struct crypto_aead *aead, const u8 *hdr, u64 pn, u8 *data, unsigned int len,
 		      bool encrypt)
@@ -447,19 +432,34 @@ static struct ieee80211_qos_hdr *mtnet_push_qos_hdr(struct sk_buff *skb,
 	return hdr;
 }
 
+/*
+ * Only queues the packet: controllers sleep between the frames they send, so one
+ * sent right away is mostly lost. mtnet_rx_data() sends the queue as the reply to
+ * the controller's next frame, while it's awake.
+ */
 static int mtnet_submit_buffer(struct gip_adapter *adap, struct gip_adapter_buffer *buf)
 {
 	struct mtnet_client *client = dev_get_drvdata(&adap->dev);
 	struct sk_buff *skb = buf->context;
-	unsigned int len = buf->length;
-	struct ieee80211_qos_hdr *hdr;
-	u16 fc = IEEE80211_FTYPE_DATA | IEEE80211_STYPE_QOS_DATA | IEEE80211_FCTL_FROMDS;
 
-	skb_put(skb, len);
+	if (skb_queue_len(&client->txq) >= MTNET_TXQ_MAX) {
+		kfree_skb(skb);
+		return -ENOSPC;
+	}
+	skb_put(skb, buf->length);
+	skb_queue_tail(&client->txq, skb);
+	return 0;
+}
+
+/* Adds the headers to a queued packet, encrypts it if needed, and sends it */
+static void mtnet_send_data(struct mtnet_client *client, struct sk_buff *skb)
+{
+	u16 fc = IEEE80211_FTYPE_DATA | IEEE80211_STYPE_QOS_DATA | IEEE80211_FCTL_FROMDS;
+	unsigned int len = skb->len;
+	struct ieee80211_qos_hdr *hdr;
 
 	if (client->encryption_enabled) {
 		u8 *ccmp = skb_push(skb, MTNET_CCMP_HDR_LEN);
-
 		u64 pn = ++client->tx_pn;
 		int err;
 
@@ -478,16 +478,65 @@ static int mtnet_submit_buffer(struct gip_adapter *adap, struct gip_adapter_buff
 		err = mtnet_ccmp(client->aead, (u8 *)hdr, pn,
 				 (u8 *)hdr + MTNET_QOS_HDR_LEN + MTNET_CCMP_HDR_LEN, len, true);
 		if (err) {
+			netdev_dbg(mtnet.ndev, "encryption failed: %d\n", err);
 			kfree_skb(skb);
-			return err;
+			return;
 		}
 		skb_put(skb, MTNET_CCMP_MIC_LEN);
 	} else {
-		hdr = mtnet_push_qos_hdr(skb, client, fc);
+		mtnet_push_qos_hdr(skb, client, fc);
 	}
 
 	mtnet_xmit(skb);
-	return 0;
+}
+
+/*
+ * Sends the queued packets, and returns false if there were none. Called with
+ * mtnet.lock held until they're handed to mac80211, so that packet numbers go out
+ * in order. Bottom halves must be off as well: transmitting turns them back on,
+ * which could otherwise run mtnet_rx() here, waiting for the same lock.
+ */
+static bool mtnet_send_queue(struct mtnet_client *client)
+{
+	struct sk_buff *skb;
+	bool sent = false;
+
+	while ((skb = skb_dequeue(&client->txq))) {
+		mtnet_send_data(client, skb);
+		sent = true;
+	}
+	return sent;
+}
+
+/* Only for clients that went quiet: the others get a reply to each frame */
+static void mtnet_keepalive(struct work_struct *work)
+{
+	u8 addrs[MTNET_MAX_CLIENTS][ETH_ALEN];
+	unsigned long flags;
+	int i, count = 0;
+	u64 now, quiet;
+
+	local_bh_disable();
+	spin_lock_irqsave(&mtnet.lock, flags);
+	now = ktime_get_ns();
+	for (i = 0; i < MTNET_MAX_CLIENTS; i++) {
+		struct mtnet_client *client = mtnet.clients[i];
+
+		if (!client)
+			continue;
+		quiet = now - client->last_reply_ns;
+		if (quiet <= 2 * MTNET_KEEPALIVE_MS * NSEC_PER_MSEC)
+			continue;
+		if (quiet > MTNET_TXQ_WAIT_MS * NSEC_PER_MSEC && mtnet_send_queue(client))
+			continue;
+		ether_addr_copy(addrs[count++], client->address);
+	}
+	spin_unlock_irqrestore(&mtnet.lock, flags);
+	local_bh_enable();
+
+	for (i = 0; i < count; i++)
+		mtnet_send_null(addrs[i]);
+	queue_delayed_work(mtnet.txwq, &mtnet.keepalive_work, msecs_to_jiffies(MTNET_KEEPALIVE_MS));
 }
 
 static int mtnet_set_encryption_key(struct gip_adapter *adap, u8 *key, int len)
@@ -509,19 +558,13 @@ static int mtnet_set_encryption_key(struct gip_adapter *adap, u8 *key, int len)
 		crypto_free_aead(aead);
 		return err;
 	}
-	/*
-	 * Transmit uses the key and packet number under the adapter's send_lock,
-	 * receive under mtnet.lock (which it holds while GIP may send, so take
-	 * them in that order)
-	 */
+	/* Transmit and receive both use the key and packet numbers under the lock */
 	spin_lock_irqsave(&mtnet.lock, flags);
-	spin_lock(&adap->send_lock);
 	old = client->aead;
 	client->aead = aead;
 	/* Starts where the hardware key setup starts its IV: packet number 1 */
 	client->tx_pn = 1;
 	client->rx_pn = 0;
-	spin_unlock(&adap->send_lock);
 	spin_unlock_irqrestore(&mtnet.lock, flags);
 	if (old)
 		crypto_free_aead(old);
@@ -548,6 +591,7 @@ static void mtnet_remove_client(int index)
 		return;
 	netdev_dbg(mtnet.ndev, "client %pM removed\n", client->address);
 	gip_destroy_adapter(client->adapter);
+	skb_queue_purge(&client->txq);
 	if (client->aead)
 		crypto_free_aead(client->aead);
 	kfree_sensitive(client);
@@ -614,6 +658,7 @@ static void mtnet_associate(const u8 *addr, u16 resp_stype)
 	if (!client)
 		return;
 	ether_addr_copy(client->address, addr);
+	skb_queue_head_init(&client->txq);
 	client->last_rx = jiffies;
 	client->added = jiffies;
 	client->last_input = jiffies;
@@ -636,9 +681,6 @@ static void mtnet_handle_event(struct work_struct *work)
 	struct mtnet_event *evt = container_of(work, struct mtnet_event, work);
 	static const u8 pair_data[] = { MTNET_RESERVED_STYPE, MTNET_PAIR_RESP, 0x00, 0x45, 0x55,
 					0x01, 0x0f, 0x8f, 0xff, 0x87, 0x1f };
-	static const u8 enc_data[] = { MTNET_RESERVED_STYPE, MTNET_ENABLE_ENCRYPTION, 0x00, 0x00 };
-	struct mtnet_client *client;
-	unsigned long flags;
 
 	switch (evt->stype) {
 	case IEEE80211_STYPE_DISASSOC:
@@ -663,15 +705,6 @@ static void mtnet_handle_event(struct work_struct *work)
 			mtnet_send_mgmt(IEEE80211_FTYPE_MGMT | MTNET_RESERVED_STYPE, evt->address,
 					pair_data, sizeof(pair_data));
 			WRITE_ONCE(pairing, false);
-		} else if (evt->cmd == MTNET_ENABLE_ENCRYPTION) {
-			netdev_dbg(mtnet.ndev, "encryption request from %pM\n", evt->address);
-			mtnet_send_mgmt(IEEE80211_FTYPE_MGMT | MTNET_RESERVED_STYPE, evt->address,
-					enc_data, sizeof(enc_data));
-			spin_lock_irqsave(&mtnet.lock, flags);
-			client = mtnet_find(evt->address);
-			if (client && client->aead)
-				client->encryption_enabled = true;
-			spin_unlock_irqrestore(&mtnet.lock, flags);
 		} else {
 			netdev_dbg(mtnet.ndev, "unhandled client command %#x from %pM\n",
 				    evt->cmd, evt->address);
@@ -692,6 +725,26 @@ static void mtnet_queue_event(u16 stype, const u8 *addr, u8 cmd)
 	ether_addr_copy(evt->address, addr);
 	INIT_WORK(&evt->work, mtnet_handle_event);
 	queue_work(mtnet.wq, &evt->work);
+}
+
+/*
+ * Answered right from the receive path, while the controller is awake: when it
+ * misses the answer, it starts over and authentication doesn't finish
+ */
+static void mtnet_enable_encryption(const u8 *addr)
+{
+	static const u8 enc_data[] = { MTNET_RESERVED_STYPE, MTNET_ENABLE_ENCRYPTION, 0x00, 0x00 };
+	struct mtnet_client *client;
+	unsigned long flags;
+
+	netdev_dbg(mtnet.ndev, "encryption request from %pM\n", addr);
+	mtnet_send_mgmt(IEEE80211_FTYPE_MGMT | MTNET_RESERVED_STYPE, addr, enc_data,
+			sizeof(enc_data));
+	spin_lock_irqsave(&mtnet.lock, flags);
+	client = mtnet_find(addr);
+	if (client && client->aead)
+		client->encryption_enabled = true;
+	spin_unlock_irqrestore(&mtnet.lock, flags);
 }
 
 static void mtnet_stale_session(struct mtnet_client *client)
@@ -860,6 +913,9 @@ static void mtnet_rx_data(struct sk_buff *skb, u8 *f, unsigned int len)
 	mtnet_note_input(client, payload, plen);
 	gip_process_buffer(client->adapter, payload, plen);
 out:
+	/* Anything queued, including what GIP just answered, replaces the QoS Null */
+	if (reply && mtnet_send_queue(client))
+		reply = false;
 	spin_unlock_irqrestore(&mtnet.lock, flags);
 	if (reply)
 		mtnet_send_null(addr2);
@@ -925,7 +981,11 @@ static int mtnet_rx(struct sk_buff *skb, struct net_device *dev, struct packet_t
 				mtnet_queue_event(fc & IEEE80211_FCTL_STYPE, f + 10, 0);
 			break;
 		case MTNET_RESERVED_STYPE:
-			if (len >= 26 && f[24] == MTNET_RESERVED_STYPE)
+			if (len < 26 || f[24] != MTNET_RESERVED_STYPE)
+				break;
+			if (f[25] == MTNET_ENABLE_ENCRYPTION)
+				mtnet_enable_encryption(f + 10);
+			else
 				mtnet_queue_event(MTNET_RESERVED_STYPE, f + 10, f[25]);
 			break;
 		}

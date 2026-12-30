@@ -342,7 +342,7 @@ because a Wi-Fi network nearby uses it, controllers can keep dropping or fail to
 the dongle use channel 44 instead, also while pairing. Valid channels are `1`, `6`, `11`, `36`, `40`, `44`, `48`,
 `149`, `153`, `157`, `161` and `165`; `0` (the default) keeps the automatic choice. A Wi-Fi network at 40 or 80 MHz
 covers several channels, for example 149 at 80 MHz covers 149 to 161. It applies to all dongles on that PC and can't be
-changed at runtime; plug the dongle in again after changing it.
+changed at runtime.
 
 ## Troubleshooting
 

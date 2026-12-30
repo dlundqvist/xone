@@ -964,13 +964,13 @@ static int xone_mt76_evaluate_channels(struct xone_mt76 *mt)
 				break;
 		}
 
-		if (i == XONE_MT_NUM_CHANNELS)
+		if (i == XONE_MT_NUM_CHANNELS) {
 			dev_warn(mt->dev, "channel %u is not supported, using %u\n",
 				 channel_param, mt->channel->index);
-		else if (!mt->channels[i].power)
+		} else if (!mt->channels[i].power) {
 			dev_warn(mt->dev, "channel %u has no transmit power set, using %u\n",
 				 channel_param, mt->channel->index);
-		else {
+		} else {
 			mt->channel = &mt->channels[i];
 			mt->channel_fixed = true;
 			dev_info(mt->dev, "using channel %u (module parameter)\n",

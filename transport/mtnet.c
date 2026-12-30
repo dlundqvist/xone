@@ -57,6 +57,14 @@
 
 #include "../bus/bus.h"
 
+#include <linux/version.h>
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+#define xone_skb_unshare skb_unclone_full
+#else
+#define xone_skb_unshare skb_unshare
+#endif
+
 #define MTNET_MAX_CLIENTS 8
 /* Beacons go out every 100 TU (102.4 ms), on the slot their timestamp names */
 #define MTNET_BEACON_TU 100
@@ -863,7 +871,7 @@ static int mtnet_rx(struct sk_buff *skb, struct net_device *dev, struct packet_t
 
 	if (!READ_ONCE(mtnet.running))
 		goto drop;
-	skb = skb_unshare(skb, GFP_ATOMIC);
+	skb = xone_skb_unshare(skb, GFP_ATOMIC);
 	if (!skb)
 		return NET_RX_DROP;
 	/* Monitor frames arrive with the radiotap header at the MAC header */

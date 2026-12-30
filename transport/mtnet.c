@@ -2001,6 +2001,13 @@ static void mtnet_start(struct net_device *dev)
 	mtnet.gate_installed = false;
 	mtnet.tx_blocked = false;
 	mtnet.ptype.dev = dev;
+	/*
+	 * If mt76x2u's probe took the "already applied" path, the semaphore is
+	 * still held. A reboot keeps the dongle powered and doesn't stop the
+	 * transport, so the next boot's probe couldn't get it and failed with
+	 * -110 until the dongle was replugged.
+	 */
+	mtnet_release_rom_semaphore();
 	WRITE_ONCE(mtnet.intf, to_usb_interface(dev->dev.parent));
 	WRITE_ONCE(mtnet.running, true);
 	WRITE_ONCE(mtnet.reprobing, false);

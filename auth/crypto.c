@@ -180,13 +180,21 @@ static int gip_auth_ecdh_get_secret(struct crypto_kpp *tfm,
 	struct kpp_request *req;
 	struct scatterlist src, dest;
 	DECLARE_CRYPTO_WAIT(wait);
+	void *key;
 	int err;
 
-	req = kpp_request_alloc(tfm, GFP_KERNEL);
-	if (!req)
+	/* a scatterlist can't point to the caller's stack */
+	key = kmemdup(pubkey, pubkey_len, GFP_KERNEL);
+	if (!key)
 		return -ENOMEM;
 
-	sg_init_one(&src, pubkey, pubkey_len);
+	req = kpp_request_alloc(tfm, GFP_KERNEL);
+	if (!req) {
+		err = -ENOMEM;
+		goto err_free_key;
+	}
+
+	sg_init_one(&src, key, pubkey_len);
 	sg_init_one(&dest, secret, secret_len);
 
 	kpp_request_set_input(req, &src, pubkey_len);
@@ -196,6 +204,9 @@ static int gip_auth_ecdh_get_secret(struct crypto_kpp *tfm,
 	err = crypto_wait_req(crypto_kpp_compute_shared_secret(req), &wait);
 
 	kpp_request_free(req);
+
+err_free_key:
+	kfree(key);
 
 	return err;
 }

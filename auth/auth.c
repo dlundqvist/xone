@@ -4,6 +4,7 @@
  */
 
 #include <linux/jiffies.h>
+#include <linux/lockdep.h>
 #include <linux/random.h>
 #include <crypto/hash.h>
 
@@ -174,6 +175,8 @@ static int gip_auth_send_pkt(struct gip_auth *auth,
 	struct gip_auth_header_full *hdr = pkt;
 	u16 data_len = len - sizeof(hdr->handshake) - GIP_AUTH_TRAILER_LEN;
 
+	lockdep_assert_held(&auth->lock);
+
 	hdr->handshake.context = GIP_AUTH_CTX_HANDSHAKE;
 	hdr->handshake.options = GIP_AUTH_OPT_ACKNOWLEDGE |
 				 GIP_AUTH_OPT_FROM_HOST;
@@ -266,21 +269,30 @@ static void gip_auth2_exchange_ecdh(struct work_struct *work)
 	struct gip_auth *auth = container_of(work, typeof(*auth),
 					     work_exchange_ecdh);
 	struct gip_auth2_pkt_host_pubkey pkt = {};
+	u8 pubkey[GIP_AUTH2_PUBKEY_LEN];
 	u8 random[GIP_AUTH_RANDOM_LEN * 2];
 	u8 secret[GIP_AUTH2_SECRET_LEN];
+	unsigned long flags;
 	int err;
 
-	memcpy(random, auth->random_host, sizeof(auth->random_host));
-	memcpy(random + sizeof(auth->random_host), auth->random_client,
-	       sizeof(auth->random_client));
+	spin_lock_irqsave(&auth->lock, flags);
+	memcpy(pubkey, auth->pubkey_client2, sizeof(pubkey));
+	spin_unlock_irqrestore(&auth->lock, flags);
 
-	err = gip_auth_compute_ecdh(auth->pubkey_client2, pkt.pubkey,
-				    sizeof(pkt.pubkey), secret);
+	/* can sleep */
+	err = gip_auth_compute_ecdh(pubkey, pkt.pubkey, sizeof(pkt.pubkey),
+				    secret);
 	if (err) {
 		dev_err(&auth->client->dev, "%s: compute ECDH failed: %d\n",
 			__func__, err);
 		return;
 	}
+
+	spin_lock_irqsave(&auth->lock, flags);
+
+	memcpy(random, auth->random_host, sizeof(auth->random_host));
+	memcpy(random + sizeof(auth->random_host), auth->random_client,
+	       sizeof(auth->random_client));
 
 	err = gip_auth_compute_prf(auth->shash_prf, "Master Secret",
 				   secret, sizeof(secret),
@@ -290,7 +302,7 @@ static void gip_auth2_exchange_ecdh(struct work_struct *work)
 	if (err) {
 		dev_err(&auth->client->dev, "%s: compute PRF failed: %d\n",
 			__func__, err);
-		return;
+		goto err_unlock;
 	}
 
 	err = gip_auth_send_pkt(auth, GIP_AUTH2_CMD_HOST_PUBKEY,
@@ -298,6 +310,9 @@ static void gip_auth2_exchange_ecdh(struct work_struct *work)
 	if (err)
 		dev_err(&auth->client->dev, "%s: send pkt failed: %d\n",
 			__func__, err);
+
+err_unlock:
+	spin_unlock_irqrestore(&auth->lock, flags);
 }
 
 static int gip_auth_send_pkt_hello(struct gip_auth *auth)
@@ -367,9 +382,13 @@ static void gip_auth_acknowledge(struct work_struct *work)
 {
 	struct gip_auth *auth = container_of(to_delayed_work(work),
 					     typeof(*auth), work_acknowledge);
+	unsigned long flags;
 	int err;
 
+	spin_lock_irqsave(&auth->lock, flags);
 	err = gip_auth_handle_pkt_acknowledge(auth);
+	spin_unlock_irqrestore(&auth->lock, flags);
+
 	if (err)
 		dev_err(&auth->client->dev, "%s: send pkt failed: %d\n",
 			__func__, err);
@@ -464,18 +483,20 @@ static void gip_auth_exchange_rsa(struct work_struct *work)
 	struct gip_auth *auth = container_of(work, typeof(*auth),
 					     work_exchange_rsa);
 	struct gip_auth_pkt_host_secret pkt = {};
+	u8 pubkey[GIP_AUTH_PUBKEY_LEN];
 	u8 random[GIP_AUTH_RANDOM_LEN * 2];
+	unsigned long flags;
 	int err;
 
-	memcpy(random, auth->random_host, sizeof(auth->random_host));
-	memcpy(random + sizeof(auth->random_host), auth->random_client,
-	       sizeof(auth->random_client));
+	spin_lock_irqsave(&auth->lock, flags);
+	memcpy(pubkey, auth->pubkey_client, sizeof(pubkey));
+	spin_unlock_irqrestore(&auth->lock, flags);
 
 	/* get random premaster secret */
 	get_random_bytes(auth->pms, sizeof(auth->pms));
 
-	err = gip_auth_encrypt_rsa(auth->pubkey_client,
-				   sizeof(auth->pubkey_client),
+	/* can sleep */
+	err = gip_auth_encrypt_rsa(pubkey, sizeof(pubkey),
 				   auth->pms, sizeof(auth->pms),
 				   pkt.encrypted_pms,
 				   sizeof(pkt.encrypted_pms));
@@ -485,6 +506,12 @@ static void gip_auth_exchange_rsa(struct work_struct *work)
 		return;
 	}
 
+	spin_lock_irqsave(&auth->lock, flags);
+
+	memcpy(random, auth->random_host, sizeof(auth->random_host));
+	memcpy(random + sizeof(auth->random_host), auth->random_client,
+	       sizeof(auth->random_client));
+
 	err = gip_auth_compute_prf(auth->shash_prf, "Master Secret",
 				   auth->pms, sizeof(auth->pms),
 				   random, sizeof(random),
@@ -493,7 +520,7 @@ static void gip_auth_exchange_rsa(struct work_struct *work)
 	if (err) {
 		dev_err(&auth->client->dev, "%s: compute PRF failed: %d\n",
 			__func__, err);
-		return;
+		goto err_unlock;
 	}
 
 	err = gip_auth_send_pkt(auth, GIP_AUTH_CMD_HOST_SECRET,
@@ -501,6 +528,9 @@ static void gip_auth_exchange_rsa(struct work_struct *work)
 	if (err)
 		dev_err(&auth->client->dev, "%s: send pkt failed: %d\n",
 			__func__, err);
+
+err_unlock:
+	spin_unlock_irqrestore(&auth->lock, flags);
 }
 
 int gip_auth_send_complete(struct gip_client *client)
@@ -520,7 +550,10 @@ static void gip_auth_complete_handshake(struct work_struct *work)
 					     work_complete);
 	u8 random[GIP_AUTH_RANDOM_LEN * 2];
 	u8 key[GIP_AUTH_SESSION_KEY_LEN];
+	unsigned long flags;
 	int err;
+
+	spin_lock_irqsave(&auth->lock, flags);
 
 	memcpy(random, auth->random_host, sizeof(auth->random_host));
 	memcpy(random + sizeof(auth->random_host), auth->random_client,
@@ -532,6 +565,9 @@ static void gip_auth_complete_handshake(struct work_struct *work)
 				   sizeof(auth->master_secret),
 				   random, sizeof(random),
 				   key, sizeof(key));
+
+	spin_unlock_irqrestore(&auth->lock, flags);
+
 	if (err) {
 		dev_err(&auth->client->dev, "%s: compute PRF failed: %d\n",
 			__func__, err);
@@ -633,6 +669,8 @@ static int gip_auth_process_pkt_data(struct gip_auth *auth, void *data, u32 len)
 int gip_auth_process_pkt(struct gip_auth *auth, void *data, u32 len)
 {
 	struct gip_auth_header_handshake *hdr = data;
+	unsigned long flags;
+	int err;
 
 	/* everything else in auth is set before the client */
 	if (!smp_load_acquire(&auth->client))
@@ -656,7 +694,11 @@ int gip_auth_process_pkt(struct gip_auth *auth, void *data, u32 len)
 		return -EPROTO;
 	}
 
-	return gip_auth_process_pkt_data(auth, data, len);
+	spin_lock_irqsave(&auth->lock, flags);
+	err = gip_auth_process_pkt_data(auth, data, len);
+	spin_unlock_irqrestore(&auth->lock, flags);
+
+	return err;
 }
 EXPORT_SYMBOL_GPL(gip_auth_process_pkt);
 
@@ -682,6 +724,7 @@ static void gip_auth_release(void *res)
 int gip_auth_start_handshake(struct gip_auth *auth, struct gip_client *client)
 {
 	struct shash_desc *shash_transcript, *shash_prf;
+	unsigned long flags;
 	int err;
 
 	shash_transcript = gip_auth_alloc_shash("sha256");
@@ -698,6 +741,7 @@ int gip_auth_start_handshake(struct gip_auth *auth, struct gip_client *client)
 	auth->shash_transcript = shash_transcript;
 	auth->shash_prf = shash_prf;
 
+	spin_lock_init(&auth->lock);
 	INIT_DELAYED_WORK(&auth->work_acknowledge, gip_auth_acknowledge);
 	INIT_WORK(&auth->work_exchange_rsa, gip_auth_exchange_rsa);
 	INIT_WORK(&auth->work_exchange_ecdh, gip_auth2_exchange_ecdh);
@@ -710,6 +754,10 @@ int gip_auth_start_handshake(struct gip_auth *auth, struct gip_client *client)
 	/* packets can be processed from now on */
 	smp_store_release(&auth->client, client);
 
-	return gip_auth_send_pkt_hello(auth);
+	spin_lock_irqsave(&auth->lock, flags);
+	err = gip_auth_send_pkt_hello(auth);
+	spin_unlock_irqrestore(&auth->lock, flags);
+
+	return err;
 }
 EXPORT_SYMBOL_GPL(gip_auth_start_handshake);

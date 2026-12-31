@@ -530,6 +530,26 @@ int gip_set_power_mode(struct gip_client *client, enum gip_power_mode mode)
 }
 EXPORT_SYMBOL_GPL(gip_set_power_mode);
 
+/*
+ * Wireless devices turn themselves off after about 15 minutes without input.
+ * This restarts that timer. It belongs to the main device, so always send it
+ * there, even if the client is the headset jack of a gamepad.
+ */
+int gip_reset_idle_timer(struct gip_client *client)
+{
+	struct gip_header hdr = {};
+	struct gip_pkt_power pkt = {};
+
+	hdr.command = GIP_CMD_POWER;
+	hdr.options = GIP_OPT_INTERNAL;
+	hdr.packet_length = sizeof(pkt);
+
+	pkt.mode = GIP_PWR_FULL;
+
+	return gip_send_pkt(client, &hdr, &pkt);
+}
+EXPORT_SYMBOL_GPL(gip_reset_idle_timer);
+
 int gip_send_authenticate(struct gip_client *client, void *pkt, u32 len,
 			  bool acknowledge)
 {

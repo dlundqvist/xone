@@ -77,6 +77,9 @@
 /* Queued packets wait this long for a frame from the controller */
 #define MTNET_TXQ_WAIT_MS 100
 #define MTNET_TXQ_MAX 64
+/* Audio packets (8 ms each) to collect before sending, and to keep at most */
+#define MTNET_AUDIOQ_TARGET 2
+#define MTNET_AUDIOQ_MAX 8
 #define MTNET_CLIENT_TIMEOUT_MS 10000
 #define MTNET_PAIRING_TIMEOUT_MS 60000
 #define MTNET_BUTTON_MS 50
@@ -187,6 +190,9 @@ struct mtnet_client {
 	struct gip_adapter *adapter;
 	/* GIP packets waiting for the controller to be awake (see mtnet_submit_buffer) */
 	struct sk_buff_head txq;
+	/* Audio packets, which are sent at an even pace (see mtnet_send_audio) */
+	struct sk_buff_head audioq;
+	bool audio_started;
 	/* Idle timeout: when the user last did something, and the last input report */
 	unsigned long last_input;
 	bool idle_off;
@@ -449,6 +455,14 @@ static int mtnet_submit_buffer(struct gip_adapter *adap, struct gip_adapter_buff
 	struct mtnet_client *client = dev_get_drvdata(&adap->dev);
 	struct sk_buff *skb = buf->context;
 
+	if (buf->type == GIP_BUF_AUDIO) {
+		skb_put(skb, buf->length);
+		skb_queue_tail(&client->audioq, skb);
+		/* The controller went quiet: old audio is no use to it later */
+		if (skb_queue_len(&client->audioq) > MTNET_AUDIOQ_MAX)
+			dev_kfree_skb_any(skb_dequeue(&client->audioq));
+		return 0;
+	}
 	if (skb_queue_len(&client->txq) >= MTNET_TXQ_MAX) {
 		kfree_skb(skb);
 		return -ENOSPC;
@@ -498,6 +512,33 @@ static void mtnet_send_data(struct mtnet_client *client, struct sk_buff *skb)
 }
 
 /*
+ * Audio is made every 8 ms, but controllers send a frame slightly less often, and not
+ * evenly. Sending whatever is there would leave some of their frames without audio and
+ * put two packets on the next, which is heard as pops. So collect a few packets first,
+ * then send one for each frame, and a second one only when they pile up.
+ */
+static bool mtnet_send_audio(struct mtnet_client *client)
+{
+	unsigned int len = skb_queue_len(&client->audioq);
+	unsigned int count = len > MTNET_AUDIOQ_TARGET ? 2 : 1;
+	struct sk_buff *skb;
+	bool sent = false;
+
+	if (!len)
+		client->audio_started = false;
+	else if (len >= MTNET_AUDIOQ_TARGET)
+		client->audio_started = true;
+	if (!client->audio_started)
+		return false;
+
+	while (count-- && (skb = skb_dequeue(&client->audioq))) {
+		mtnet_send_data(client, skb);
+		sent = true;
+	}
+	return sent;
+}
+
+/*
  * Sends the queued packets, and returns false if there were none. Called with
  * mtnet.lock held until they're handed to mac80211, so that packet numbers go out
  * in order. Bottom halves must be off as well: transmitting turns them back on,
@@ -512,7 +553,7 @@ static bool mtnet_send_queue(struct mtnet_client *client)
 		mtnet_send_data(client, skb);
 		sent = true;
 	}
-	return sent;
+	return mtnet_send_audio(client) || sent;
 }
 
 /* Only for clients that went quiet: the others get a reply to each frame */
@@ -599,6 +640,7 @@ static void mtnet_remove_client(int index)
 	netdev_dbg(mtnet.ndev, "client %pM removed\n", client->address);
 	gip_destroy_adapter(client->adapter);
 	skb_queue_purge(&client->txq);
+	skb_queue_purge(&client->audioq);
 	if (client->aead)
 		crypto_free_aead(client->aead);
 	kfree_sensitive(client);
@@ -666,6 +708,7 @@ static void mtnet_associate(const u8 *addr, u16 resp_stype)
 		return;
 	ether_addr_copy(client->address, addr);
 	skb_queue_head_init(&client->txq);
+	skb_queue_head_init(&client->audioq);
 	client->last_rx = jiffies;
 	client->added = jiffies;
 	client->last_input = jiffies;

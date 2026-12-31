@@ -337,8 +337,10 @@ that PC and can't be changed at runtime.
 
 ### Channel of the wireless dongle
 
-The dongle starts on the channel with the highest transmit power, preferring 5 GHz. If that channel is busy, for example
-because a Wi-Fi network nearby uses it, controllers can keep dropping or fail to connect. `xone_dongle.channel=44` makes
+By default the dongle samples busy airtime on each powered channel at startup and picks the least busy one,
+breaking ties by transmit power. This adds about 1.8 seconds for 12 channels. If counter reads fail or fewer
+than two samples are valid, it falls back to transmit power with a preference for 5 GHz. A fixed channel skips
+the survey. `xone_dongle.channel=44` makes
 the dongle use channel 44 instead, also while pairing. Valid channels are `1`, `6`, `11`, `36`, `40`, `44`, `48`,
 `149`, `153`, `157`, `161` and `165`; `0` (the default) keeps the automatic choice. A Wi-Fi network at 40 or 80 MHz
 covers several channels, for example 149 at 80 MHz covers 149 to 161. It applies to all dongles on that PC and can't be

@@ -12,7 +12,6 @@
 #include <linux/overflow.h>
 
 #include "mt76.h"
-#include "channel_survey.h"
 
 /* bulk transfer timeout in ms */
 #define XONE_MT_USB_TIMEOUT 1000
@@ -915,9 +914,30 @@ static int xone_mt76_get_channel_power(struct xone_mt76 *mt,
 	return 0;
 }
 
-/* MT_CH_TIME_CFG is set to 0x015f during radio setup, enabling the
- * read-and-clear counters. Discard airtime from the previous channel,
- * then listen for longer than a common 100 TU beacon interval.
+/* Return occupied airtime in permille, or -ENODATA for an invalid sample. */
+static int xone_mt76_busy_score(u32 busy, u32 idle, s64 elapsed)
+{
+	u32 total, tolerance;
+
+	/* All times are in microseconds. Bound the inputs before arithmetic. */
+	if (elapsed < 100000 || elapsed > 500000)
+		return -ENODATA;
+
+	/* Allow for skew between the two USB register reads. */
+	tolerance = elapsed / 4;
+	if (busy > elapsed + tolerance || idle > elapsed + tolerance)
+		return -ENODATA;
+
+	total = busy + idle;
+	if (total < elapsed - tolerance || total > elapsed + tolerance)
+		return -ENODATA;
+
+	return DIV_ROUND_CLOSEST(busy * 1000U, total);
+}
+
+/*
+ * MT_CH_TIME_CFG enables read-to-clear counters. Discard airtime from
+ * the previous channel, then listen for longer than a 100 TU beacon interval.
  */
 static int xone_mt76_survey(struct xone_mt76 *mt)
 {
@@ -937,18 +957,15 @@ static int xone_mt76_survey(struct xone_mt76 *mt)
 		return -EIO;
 
 	elapsed = ktime_us_delta(ktime_get(), start);
-	if (elapsed > 500000)
-		return -1;
-	return xone_busy_score(busy, idle, elapsed);
+	return xone_mt76_busy_score(busy, idle, elapsed);
 }
 
 static int xone_mt76_evaluate_channels(struct xone_mt76 *mt)
 {
-	struct xone_mt76_channel *chan;
+	struct xone_mt76_channel *chan, *best = NULL;
 	bool is_5ghz, found_5ghz = false;
-	struct xone_mt76_channel *best = NULL;
 	bool survey = !channel_param;
-	int score, best_score = -1, valid = 0;
+	int score, best_score = 0, valid = 0;
 	int i, err, pow = 0;
 
 	mt->channel = NULL;
@@ -998,8 +1015,8 @@ static int xone_mt76_evaluate_channels(struct xone_mt76 *mt)
 			continue;
 
 		valid++;
-		if (xone_prefer_channel(score, chan->power, best_score,
-					best ? best->power : 0)) {
+		if (!best || score < best_score ||
+		    (score == best_score && chan->power > best->power)) {
 			best = chan;
 			best_score = score;
 		}

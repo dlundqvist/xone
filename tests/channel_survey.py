@@ -6,7 +6,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 source = (root / 'transport/mt76.c').read_text()
-loop = source[source.index('static int xone_mt76_survey('):
+loop = source[source.index('static int xone_mt76_busy_score('):
               source.index('static int xone_mt76_init_channels(')]
 mock = r"""
 #include <assert.h>
@@ -14,7 +14,7 @@ mock = r"""
 #include <errno.h>
 #define MT_PHY_BW_20 0
 #include <string.h>
-#include "transport/channel_survey.h"
+#define DIV_ROUND_CLOSEST(x, y) (((x) + (y) / 2) / (y))
 typedef unsigned int u32;
 typedef long long s64, ktime_t;
 #define dev_warn(...) ((void)0)
@@ -25,9 +25,14 @@ enum { MT_CH_BUSY, MT_CH_IDLE };
 struct xone_mt76_channel { unsigned char index, power, bandwidth; };
 struct xone_mt76 {
     struct xone_mt76_channel channels[3], *channel;
-    int pos; bool channel_fixed;
+    int pos;
+    bool channel_fixed;
 };
-static struct xone_mt76_channel xone_mt76_channels[] = {{1,30,0},{36,10,1},{149,15,1}};
+static struct xone_mt76_channel xone_mt76_channels[] = {
+    { .index = 1,   .power = 30, .bandwidth = MT_PHY_BW_20 },
+    { .index = 36,  .power = 10, .bandwidth = 1 },
+    { .index = 149, .power = 15, .bandwidth = 1 },
+};
 static unsigned channel_param, busy[] = {90000,1000,30000};
 static int fail_read = -1, fail_switch = -1, reads;
 static ktime_t now;
@@ -50,23 +55,39 @@ static int xone_mt76_read_register(struct xone_mt76 *mt, int reg, u32 *out)
 }
 """
 cases = r"""
+static struct xone_mt76 radio;
+
+static void picks(unsigned int channel)
+{
+    assert(xone_mt76_evaluate_channels(&radio) == 0);
+    assert(radio.channel && radio.channel->index == channel);
+}
+
 int main(void)
 {
-    struct xone_mt76 radio;
-    #define picks(n) assert(!xone_mt76_evaluate_channels(&radio) && radio.channel->index == (n))
-    assert(xone_busy_score(0,0,130000) < 0);
-    assert(xone_busy_score(~0U,1,130000) < 0);
-    assert(xone_busy_score(65000,65000,130000) == 500);
-    assert(xone_busy_score(0,130000,600000) < 0);
+
+    assert(xone_mt76_busy_score(0,0,130000) < 0);
+    assert(xone_mt76_busy_score(~0U,1,130000) < 0);
+    assert(xone_mt76_busy_score(65000,65000,130000) == 500);
+    assert(xone_mt76_busy_score(0,130000,600000) < 0);
     picks(36);
     assert(reads == 12 && now == 450000);
     channel_param = 1;
     picks(1);
     assert(reads == 12 && now == 450000);
     assert(radio.channel_fixed);
+    /* An unsupported override skips the survey. Upstream prefers
+     * powered 5 GHz channels, so 149 beats both 36 and 2.4 GHz channel 1.
+     */
     channel_param = 99;
     picks(149);
     assert(!radio.channel_fixed);
+    assert(reads == 12);
+    xone_mt76_channels[1].power = xone_mt76_channels[2].power = 0;
+    picks(1);
+    xone_mt76_channels[1].power = 10;
+    xone_mt76_channels[2].power = 15;
+
     channel_param = 0;
     busy[2] = 1000;
     picks(149);
@@ -75,6 +96,9 @@ int main(void)
     xone_mt76_channels[1].power = 0;
     picks(149);
     xone_mt76_channels[1].power = 10;
+    /* A late USB failure must discard even two valid samples. */
+    fail_read = 2;
+    picks(149);
     fail_read = 1;
     picks(149);
     fail_read = -1;

@@ -81,7 +81,7 @@ MODULE_PARM_DESC(override_mac, "Override MAC address (6 bytes), helps deconflict
 
 static ushort channel_param;
 module_param_named(channel, channel_param, ushort, 0444);
-MODULE_PARM_DESC(channel, "Wireless channel to use instead of the one picked by transmit power, also while pairing (0 = automatic). Valid: 1, 6, 11, 36, 40, 44, 48, 149, 153, 157, 161, 165");
+MODULE_PARM_DESC(channel, "Wireless channel to use instead of automatic selection, also while pairing (0 = automatic). Valid: 1, 6, 11, 36, 40, 44, 48, 149, 153, 157, 161, 165");
 
 static int xone_mt76_read_register(struct xone_mt76 *mt, u32 addr, u32 *val)
 {
@@ -914,10 +914,58 @@ static int xone_mt76_get_channel_power(struct xone_mt76 *mt,
 	return 0;
 }
 
+/* Return occupied airtime in permille, or -ENODATA for an invalid sample. */
+static int xone_mt76_busy_score(u32 busy, u32 idle, s64 elapsed)
+{
+	u32 total, tolerance;
+
+	/* All times are in microseconds. Bound the inputs before arithmetic. */
+	if (elapsed < 100000 || elapsed > 500000)
+		return -ENODATA;
+
+	/* Allow for skew between the two USB register reads. */
+	tolerance = elapsed / 4;
+	if (busy > elapsed + tolerance || idle > elapsed + tolerance)
+		return -ENODATA;
+
+	total = busy + idle;
+	if (total < elapsed - tolerance || total > elapsed + tolerance)
+		return -ENODATA;
+
+	return DIV_ROUND_CLOSEST(busy * 1000U, total);
+}
+
+/*
+ * MT_CH_TIME_CFG enables read-to-clear counters. Discard airtime from
+ * the previous channel, then listen for longer than a 100 TU beacon interval.
+ */
+static int xone_mt76_survey(struct xone_mt76 *mt)
+{
+	u32 busy, idle;
+	ktime_t start;
+	s64 elapsed;
+
+	usleep_range(20000, 25000);
+	if (xone_mt76_read_register(mt, MT_CH_BUSY, &busy) ||
+	    xone_mt76_read_register(mt, MT_CH_IDLE, &idle))
+		return -EIO;
+
+	start = ktime_get();
+	msleep(130);
+	if (xone_mt76_read_register(mt, MT_CH_BUSY, &busy) ||
+	    xone_mt76_read_register(mt, MT_CH_IDLE, &idle))
+		return -EIO;
+
+	elapsed = ktime_us_delta(ktime_get(), start);
+	return xone_mt76_busy_score(busy, idle, elapsed);
+}
+
 static int xone_mt76_evaluate_channels(struct xone_mt76 *mt)
 {
-	struct xone_mt76_channel *chan;
+	struct xone_mt76_channel *chan, *best = NULL;
 	bool is_5ghz, found_5ghz = false;
+	bool survey = !channel_param;
+	int score, best_score = 0, valid = 0;
 	int i, err, pow = 0;
 
 	mt->channel = NULL;
@@ -953,10 +1001,34 @@ static int xone_mt76_evaluate_channels(struct xone_mt76 *mt)
 
 		dev_dbg(mt->dev, "%s: channel=%u, power=%u\n", __func__,
 			chan->index, chan->power);
+
+		if (!survey || !chan->power)
+			continue;
+
+		score = xone_mt76_survey(mt);
+		if (score == -EIO) {
+			/* Avoid repeated USB timeouts on a failing adapter. */
+			survey = false;
+			continue;
+		}
+		if (score < 0)
+			continue;
+
+		valid++;
+		if (!best || score < best_score ||
+		    (score == best_score && chan->power > best->power)) {
+			best = chan;
+			best_score = score;
+		}
 	}
 
-	if (mt->channel == NULL)
+	if (survey && valid >= 2) {
+		mt->channel = best;
+		dev_dbg(mt->dev, "survey: channel %u, busy %d/1000, %d valid samples\n",
+			best->index, best_score, valid);
+	} else if (!mt->channel) {
 		mt->channel = chan;
+	}
 
 	if (channel_param) {
 		for (i = 0; i < XONE_MT_NUM_CHANNELS; i++) {

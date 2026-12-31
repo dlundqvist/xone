@@ -129,7 +129,9 @@ is a firmware setup option. After waking, the dongle is re-probed and the contro
 Known limits:
 
 - The module uses the channel the dongle has the most transmit power on, preferring 5 GHz, and stays on it: it doesn't
-  look for a quiet channel. If yours is busy, set another one with the `channel` module parameter. The channel in use is
+  look for a quiet channel. If yours is busy, controllers can keep dropping or fail to connect. Set another one with
+  `xone_mtnet.channel`, for example `153`. Valid channels are `1`, `6`, `11`, `36`, `40`, `44`, `48`, `149`, `153`,
+  `157`, `161` and `165`; `0` (the default) is the automatic choice. The channel in use is
   in `/sys/module/xone_mtnet/parameters/active_channel`.
 - Your country has to allow transmitting on the channel. While none is set (`country 00` in `iw reg get`), no 5 GHz
   channel does, so the module uses 2.4 GHz, which is untested. Set your country with `sudo iw reg set <country code>`

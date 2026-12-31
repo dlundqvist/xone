@@ -138,9 +138,9 @@
 #define MTNET_CCMP_MIC_LEN 8
 #define MTNET_KEY_LEN 16
 
-static int channel;
-module_param(channel, int, 0444);
-MODULE_PARM_DESC(channel, "Channel to use (0 = the one the dongle has the most transmit power on)");
+static ushort channel;
+module_param(channel, ushort, 0444);
+MODULE_PARM_DESC(channel, "Wireless channel to use instead of the one picked by transmit power (0 = automatic). Valid: 1, 6, 11, 36, 40, 44, 48, 149, 153, 157, 161, 165");
 
 static int active_channel;
 module_param(active_channel, int, 0444);
@@ -1226,7 +1226,8 @@ static int mtnet_efuse_read(u16 addr, u8 *data)
 /*
  * Picks the first channel with the highest transmit power in the EFUSE (chain 0),
  * preferring 5 GHz, from the same channels and in the same way as xone_dongle.
- * Channels that don't allow transmitting are only picked if none do.
+ * Channels that don't allow transmitting are only picked if none do. The channel
+ * parameter replaces the pick if it's one of these channels and has a power set.
  */
 static int mtnet_pick_channel(void)
 {
@@ -1241,14 +1242,19 @@ static int mtnet_pick_channel(void)
 	};
 	int i, err, best = MTNET_DEFAULT_CHANNEL, best_power = 0;
 	bool best_allowed = false, best_5ghz = false;
+	bool supported = false, has_power = false;
 	u8 efuse[3 * MTNET_EFUSE_BLOCK_LEN];
+
+	for (i = 0; i < ARRAY_SIZE(table); i++)
+		if (table[i].channel == channel)
+			supported = true;
 
 	for (i = 0; i < 3; i++) {
 		err = mtnet_efuse_read(0x50 + i * MTNET_EFUSE_BLOCK_LEN,
 				       efuse + i * MTNET_EFUSE_BLOCK_LEN);
 		if (err) {
 			netdev_warn(mtnet.ndev, "can't read the transmit power: %d\n", err);
-			return best;
+			return supported ? channel : best;
 		}
 	}
 
@@ -1265,6 +1271,8 @@ static int mtnet_pick_channel(void)
 						   -(int)(offset & GENMASK(5, 0));
 		netdev_dbg(mtnet.ndev, "channel %d: power %d%s\n", ch, power,
 			   allowed ? "" : ", not allowed");
+		if (ch == channel)
+			has_power = true;
 		if (allowed != best_allowed) {
 			if (!allowed)
 				continue;
@@ -1276,7 +1284,19 @@ static int mtnet_pick_channel(void)
 		best_allowed = allowed;
 		best_5ghz = is_5ghz;
 	}
-	return best;
+
+	if (!channel)
+		return best;
+	if (!supported) {
+		netdev_warn(mtnet.ndev, "channel %u is not supported, using %d\n", channel, best);
+		return best;
+	}
+	if (!has_power) {
+		netdev_warn(mtnet.ndev, "channel %u has no transmit power set, using %d\n",
+			    channel, best);
+		return best;
+	}
+	return channel;
 }
 
 /* Replaces the lost-client event Microsoft's firmware sends */
@@ -2130,7 +2150,7 @@ static void mtnet_start(struct net_device *dev)
 	 * -110 until the dongle was replugged.
 	 */
 	mtnet_release_rom_semaphore();
-	active_channel = channel ? channel : mtnet_pick_channel();
+	active_channel = mtnet_pick_channel();
 	WRITE_ONCE(mtnet.intf, to_usb_interface(dev->dev.parent));
 	WRITE_ONCE(mtnet.running, true);
 	WRITE_ONCE(mtnet.reprobing, false);

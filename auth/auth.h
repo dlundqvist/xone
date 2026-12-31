@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
@@ -26,9 +27,17 @@ struct gip_client;
 struct gip_auth {
 	struct gip_client *client;
 
+	/*
+	 * Protects everything below that's shared by the packet handler and the
+	 * works. Taken before the client's chunk_lock and the adapter's
+	 * send_lock.
+	 */
+	spinlock_t lock;
+
 	struct shash_desc *shash_transcript;
 	struct shash_desc *shash_prf;
 
+	struct delayed_work work_acknowledge;
 	struct work_struct work_exchange_rsa;
 	struct work_struct work_exchange_ecdh;
 	struct work_struct work_complete;

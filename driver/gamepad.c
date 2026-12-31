@@ -43,6 +43,14 @@ MODULE_PARM_DESC(trigger_rumble, "Also rumble the triggers, depending on how far
 #define GIP_GP_RUMBLE_RETRIES 5
 #define GIP_GP_TRIGGER_MAX 1023
 
+/*
+ * Windows starts the handshake at least 50 ms after the first status packet.
+ * Some PDP gamepads don't answer otherwise. That packet can arrive before probe
+ * has returned, and is dropped then, so don't wait for it forever.
+ */
+#define GIP_GP_AUTH_DELAY msecs_to_jiffies(50)
+#define GIP_GP_AUTH_TIMEOUT msecs_to_jiffies(500)
+
 /* movement smaller than this does not count as activity (stick drift) */
 #define GIP_GP_IDLE_STICK_DELTA 4096
 #define GIP_GP_IDLE_TRIGGER_DELTA 64
@@ -184,6 +192,9 @@ struct gip_gamepad {
 	PaddleCapability paddle_support;
 
 	struct gip_gamepad_rumble rumble;
+
+	struct delayed_work work_auth;
+	bool auth_wait_status;
 
 	struct {
 		struct delayed_work work;
@@ -545,7 +556,29 @@ static int gip_gamepad_op_battery(struct gip_client *client,
 
 	gip_report_battery(&gamepad->battery, type, level);
 
+	if (gamepad->auth_wait_status) {
+		gamepad->auth_wait_status = false;
+		mod_delayed_work(system_power_efficient_wq, &gamepad->work_auth,
+				 GIP_GP_AUTH_DELAY);
+	}
+
 	return 0;
+}
+
+static void gip_gamepad_start_auth(struct work_struct *work)
+{
+	struct gip_gamepad *gamepad = container_of(to_delayed_work(work),
+						   typeof(*gamepad), work_auth);
+	int err;
+
+	/* the first status packet arrived after the timeout */
+	if (gamepad->auth.client)
+		return;
+
+	err = gip_auth_start_handshake(&gamepad->auth, gamepad->client);
+	if (err)
+		dev_err(&gamepad->client->dev, "%s: start handshake failed: %d\n",
+			__func__, err);
 }
 
 static int gip_gamepad_op_authenticate(struct gip_client *client,
@@ -553,8 +586,8 @@ static int gip_gamepad_op_authenticate(struct gip_client *client,
 {
 	struct gip_gamepad *gamepad = dev_get_drvdata(&client->dev);
 
-	/* authentication was skipped */
-	if (!gamepad->auth.client)
+	/* authentication was skipped, or has not started yet */
+	if (!READ_ONCE(gamepad->auth.client))
 		return 0;
 
 	return gip_auth_process_pkt(&gamepad->auth, data, len);
@@ -726,6 +759,7 @@ static void gip_gamepad_remove(struct gip_client *client)
 	struct gip_gamepad *gamepad = dev_get_drvdata(&client->dev);
 	unsigned long flags;
 
+	cancel_delayed_work_sync(&gamepad->work_auth);
 	cancel_delayed_work_sync(&gamepad->idle.work);
 
 	/* unregistering the input device later stops effects still playing */
@@ -758,6 +792,7 @@ static int gip_gamepad_probe(struct gip_client *client)
 
 	gamepad->client = client;
 	INIT_DELAYED_WORK(&gamepad->idle.work, gip_gamepad_idle_work);
+	INIT_DELAYED_WORK(&gamepad->work_auth, gip_gamepad_start_auth);
 
 	err = gip_set_power_mode(client, GIP_PWR_ON);
 	if (err)
@@ -796,16 +831,19 @@ static int gip_gamepad_probe(struct gip_client *client)
 	gip_gamepad_idle_touch(gamepad);
 
 	/*
-	 * Last, because the answer is dropped until probe has returned. The
-	 * gamepad doesn't send it again, and disconnects a few seconds later.
+	 * Last, so that an error in probe doesn't have to stop it. The gamepad
+	 * disconnects after a few seconds if this doesn't happen.
 	 */
-	if (gip_gamepad_skip_auth(client))
+	if (gip_gamepad_skip_auth(client)) {
 		err = gip_auth_send_complete(client);
-	else
-		err = gip_auth_start_handshake(&gamepad->auth, client);
-	if (err) {
-		gip_gamepad_remove(client);
-		return err;
+		if (err) {
+			gip_gamepad_remove(client);
+			return err;
+		}
+	} else {
+		gamepad->auth_wait_status = true;
+		queue_delayed_work(system_power_efficient_wq,
+				   &gamepad->work_auth, GIP_GP_AUTH_TIMEOUT);
 	}
 
 	return 0;

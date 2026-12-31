@@ -385,8 +385,11 @@ static int xone_dongle_pairing_handler(struct xone_dongle *dongle, bool enable,
 		dongle->pairing_scan_idx = xone_dongle_find_channel_idx(dongle);
 		mod_delayed_work(system_percpu_wq, &dongle->pairing_work,
 				 msecs_to_jiffies(timeout_secs * 1000));
-		mod_delayed_work(system_percpu_wq, &dongle->pairing_scan_work,
-				 XONE_DONGLE_PAIR_SCAN_INTERVAL);
+		/* a channel set by the channel parameter stays */
+		if (!dongle->mt.channel_fixed)
+			mod_delayed_work(system_percpu_wq,
+					 &dongle->pairing_scan_work,
+					 XONE_DONGLE_PAIR_SCAN_INTERVAL);
 	} else {
 		cancel_delayed_work(&dongle->pairing_scan_work);
 		usb_autopm_put_interface(to_usb_interface(dongle->mt.dev));
@@ -438,7 +441,7 @@ static void xone_dongle_pairing_scan(struct work_struct *work)
 
 	mutex_lock(&dongle->pairing_lock);
 
-	if (!dongle->pairing)
+	if (!dongle->pairing || dongle->mt.channel_fixed)
 		goto out_unlock;
 
 	/*

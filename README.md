@@ -129,9 +129,9 @@ is a firmware setup option. After waking, the dongle is re-probed and the contro
 Known limits:
 
 - The module uses the channel the dongle has the most transmit power on, preferring 5 GHz, and stays on it: it doesn't
-  look for a quiet channel. If yours is busy, controllers can keep dropping or fail to connect. Set another one with
-  `xone_mtnet.channel`, for example `153`. Valid channels are `1`, `6`, `11`, `36`, `40`, `44`, `48`, `149`, `153`,
-  `157`, `161` and `165`; `0` (the default) is the automatic choice. The channel in use is
+  look for a quiet channel. If yours is busy, controllers can keep dropping or fail to connect, and headset audio can
+  cut out. Set another one with `xone_mtnet.channel`, for example `153`. Valid channels are `1`, `6`, `11`, `36`, `40`,
+  `44`, `48`, `149`, `153`, `157`, `161` and `165`; `0` (the default) is the automatic choice. The channel in use is
   in `/sys/module/xone_mtnet/parameters/active_channel`.
 - Your country has to allow transmitting on the channel. While none is set (`country 00` in `iw reg get`), no 5 GHz
   channel does, so the module uses 2.4 GHz, which is untested. Set your country with `sudo iw reg set <country code>`
@@ -142,7 +142,8 @@ Known limits:
   for a controller about every 10 seconds while the computer sleeps.
 - Wake on wireless relies on a small patch to Mediatek's firmware in the dongle's memory that is specific to the
   firmware build in `linux-firmware`.
-- Only the Xbox One S (1708) and Elite Series 1 controllers have been tested. Wireless headset audio is untested.
+- Only the Elite Series 1 (1698), Xbox One S (1708) and Xbox Series X|S (1914) controllers have been tested, each with a
+  headset plugged into it. Headsets that connect to the dongle themselves are untested.
 
 ## Releases
 

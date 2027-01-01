@@ -339,7 +339,7 @@ static struct {
 	struct usb_interface *intf;
 } mtnet;
 
-/* What's to know about a queued packet, in its skb->cb */
+/* What's to know about a queued packet, in its skb->cb. alloc_skb() clears that */
 struct mtnet_tx_info {
 	u64 queued_ns;
 	bool audio;
@@ -2705,4 +2705,5 @@ module_init(mtnet_init);
 module_exit(mtnet_exit);
 
 MODULE_DESCRIPTION("xone transport for the Xbox wireless dongle on mt76x2u");
+MODULE_VERSION("#VERSION#");
 MODULE_LICENSE("GPL");

@@ -247,6 +247,11 @@ static bool gip_headset_copy_playback(struct gip_headset_stream *stream,
 	size_t buf_size = snd_pcm_lib_buffer_bytes(stream->substream);
 	size_t remaining = buf_size - stream->pointer;
 
+	/*
+	 * The buffer holds at least one packet of the usual length, and the
+	 * longest one has only one frame more (see gip_headset_max_length()).
+	 * So it never wraps around more than once.
+	 */
 	if (len <= remaining) {
 		memcpy(data, src + stream->pointer, len);
 	} else {

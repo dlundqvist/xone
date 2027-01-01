@@ -94,17 +94,47 @@
 #define MTNET_BUTTON_RELEASED BIT(30)
 
 /*
- * The dongle transmits and receives on one chain, and mt76x2u sets this chip up
- * for two. These are the steps of the kernel's mt76x2_phy_set_antenna() for chain
- * 0, which exists only for the PCI version of the chip.
+ * The EFUSE says how many chains a dongle has: Microsoft's has one to transmit and
+ * two to receive. mt76x2u sets this chip up for two of each. For one transmit chain,
+ * these are the steps of the kernel's mt76x2_phy_set_antenna(), which exists only for
+ * the PCI version of the chip, and of mt76x02_phy_set_rxpath().
  */
+#define MTNET_EFUSE_NIC_CONF_0 0x34
+#define MTNET_EFUSE_RX_CHAINS GENMASK(3, 0)
+#define MTNET_EFUSE_TX_CHAINS GENMASK(7, 4)
 #define MTNET_REG_TX_PIN_CFG 0x1328
 #define MTNET_TX_PIN_TXANT GENMASK(3, 0)
 #define MTNET_REG_BBP_CORE32 (0x2000 + (32 << 2))
 #define MTNET_REG_BBP_CORE33 (0x2000 + (33 << 2))
 #define MTNET_REG_BBP_IBI9 (0x2100 + (9 << 2))
 #define MTNET_REG_BBP_AGC0 0x2300
+#define MTNET_AGC0_RX_CHAINS (BIT(4) | BIT(3) | BIT(1) | BIT(0))
+#define MTNET_AGC0_RX_CHAINS_2 BIT(3)
+#define MTNET_AGC0_RX_CHAIN_1 BIT(0)
 #define MTNET_REG_BBP_TXBE5 (0x2700 + (5 << 2))
+
+/*
+ * Microsoft's dongles have their own version of the chip (7632), and an amplifier for each
+ * band between it and the antenna, for sending as well as receiving. A pin of the chip
+ * turns each one on: pin 1 for 2.4 GHz, 3 for channels 36 to 48, and 19 for 149 to 165.
+ * mt76x2u doesn't know about them, as nothing in the EFUSE says so. While they're off, what
+ * gets through is weak and distorted, so controllers miss many frames. While one is on, the
+ * chip has to put out less, or it overdrives the amplifier. All of this is as Microsoft's
+ * firmware sets it up (see mtnet_init_radio() for the dongle that's different).
+ */
+#define MTNET_REG_ASIC_VERSION 0x0000
+#define MTNET_ASIC_MICROSOFT 0x7632
+#define MTNET_REG_PIN_FUNCTION_0 0x0120	/* pins 0 to 7, 4 bits each */
+#define MTNET_REG_PIN_FUNCTION_16 0x0128	/* pins 16 to 23 */
+#define MTNET_REG_PIN_INPUT 0x01b8	/* 1 = input, 0 = output */
+#define MTNET_REG_PIN_OUTPUT 0x01bc
+#define MTNET_PIN_2GHZ BIT(1)
+#define MTNET_PIN_5GHZ_LOW BIT(3)
+#define MTNET_PIN_5GHZ_HIGH BIT(19)
+#define MTNET_PINS (MTNET_PIN_2GHZ | MTNET_PIN_5GHZ_LOW | MTNET_PIN_5GHZ_HIGH)
+#define MTNET_REG_TX_ALC_CFG_4 0x13c0
+#define MTNET_TX_ALC_2GHZ 0x1f1f
+#define MTNET_TX_ALC_5GHZ 0x1c1c
 
 /*
  * The hardware acknowledges frames sent to the address in MT_MAC_ADDR, and
@@ -235,6 +265,12 @@ static struct {
 	bool running;
 	unsigned long pairing_since;
 	unsigned long last_unknown;
+	u8 tx_chains, rx_chains;
+	/* Send on the second chain */
+	bool second_chain;
+	/* Microsoft's dongles: the pin of the amplifier, and the setting of the chip's output */
+	u32 amplifier_pin, tx_alc, saved_tx_alc;
+	bool amplifier_on;
 	/* Wake on wireless */
 	u8 cmd_ep;
 	bool wow_armed;
@@ -1075,23 +1111,69 @@ static int mtnet_reg_rmw(u32 addr, u32 mask, u32 val)
 	return mtnet_reg_write(addr, (old & ~mask) | val);
 }
 
-static void mtnet_set_single_chain(void)
+static void mtnet_set_chains(void)
+{
+	u32 val, rx = mtnet.rx_chains > 1 ? MTNET_AGC0_RX_CHAINS_2 : 0;
+	bool second = mtnet.second_chain;
+
+	if (mtnet.tx_chains > 1 || mtnet_reg_read(MTNET_REG_TX_PIN_CFG, &val) ||
+	    (val & MTNET_TX_PIN_TXANT) == (second ? 0xc : 0x3))
+		return;
+
+	netdev_dbg(mtnet.ndev, "selecting one transmit chain\n");
+	if (mtnet_reg_rmw(MTNET_REG_BBP_IBI9, BIT(11), 0) ||
+	    mtnet_reg_rmw(MTNET_REG_BBP_TXBE5, GENMASK(1, 0), second ? 1 : 0) ||
+	    mtnet_reg_rmw(MTNET_REG_BBP_CORE32, GENMASK(21, 20), (second ? 1 : 2) << 20) ||
+	    mtnet_reg_rmw(MTNET_REG_BBP_CORE33, GENMASK(12, 9), (second ? 1 : 4) << 9) ||
+	    mtnet_reg_rmw(MTNET_REG_BBP_AGC0, MTNET_AGC0_RX_CHAINS,
+			  second ? MTNET_AGC0_RX_CHAIN_1 : rx))
+		return;
+	mtnet_reg_rmw(MTNET_REG_TX_PIN_CFG, MTNET_TX_PIN_TXANT, second ? 0xc : 0x3);
+}
+
+static void mtnet_set_amplifier(void)
 {
 	u32 val;
 
-	/* mt76x2u can restore these when it changes channel, so this runs repeatedly */
-	if (mtnet_reg_read(MTNET_REG_TX_PIN_CFG, &val) ||
-	    (val & MTNET_TX_PIN_TXANT) == 0x3)
+	if (!mtnet.tx_alc || mtnet_reg_read(MTNET_REG_TX_ALC_CFG_4, &val) ||
+	    (val == mtnet.tx_alc && mtnet.amplifier_on))
 		return;
 
-	netdev_dbg(mtnet.ndev, "selecting one radio chain\n");
-	if (mtnet_reg_rmw(MTNET_REG_BBP_IBI9, BIT(11), 0) ||
-	    mtnet_reg_rmw(MTNET_REG_BBP_TXBE5, GENMASK(1, 0), 0) ||
-	    mtnet_reg_rmw(MTNET_REG_BBP_CORE32, GENMASK(21, 20), 2 << 20) ||
-	    mtnet_reg_rmw(MTNET_REG_BBP_CORE33, GENMASK(12, 9), 4 << 9) ||
-	    mtnet_reg_rmw(MTNET_REG_BBP_AGC0, BIT(4) | BIT(3) | BIT(1) | BIT(0), 0))
+	netdev_dbg(mtnet.ndev, "turning on the amplifier\n");
+	if (val != mtnet.tx_alc)
+		mtnet.saved_tx_alc = val;
+	mtnet.amplifier_on =
+		!mtnet_reg_write(MTNET_REG_TX_ALC_CFG_4, mtnet.tx_alc) &&
+		!mtnet_reg_rmw(MTNET_REG_PIN_OUTPUT, MTNET_PINS, mtnet.amplifier_pin) &&
+		!mtnet_reg_rmw(MTNET_REG_PIN_INPUT, MTNET_PINS, 0) &&
+		!mtnet_reg_rmw(MTNET_REG_PIN_FUNCTION_0, 0xf0f0, 0x1010) &&
+		!mtnet_reg_rmw(MTNET_REG_PIN_FUNCTION_16, 0xf000, 0x1000);
+}
+
+/* mt76x2u expects it to be off */
+static void mtnet_stop_amplifier(void)
+{
+	if (!mtnet.amplifier_on)
 		return;
-	mtnet_reg_rmw(MTNET_REG_TX_PIN_CFG, MTNET_TX_PIN_TXANT, 0x3);
+	mtnet.amplifier_on = false;
+	mtnet_reg_rmw(MTNET_REG_PIN_OUTPUT, MTNET_PINS, 0);
+	mtnet_reg_write(MTNET_REG_TX_ALC_CFG_4, mtnet.saved_tx_alc);
+}
+
+/* mt76x2u undoes these when it changes the channel, so this runs repeatedly */
+static void mtnet_set_radio(void)
+{
+	struct mutex *lock = &mtnet.ndev->ieee80211_ptr->wiphy->mtx;
+
+	/*
+	 * Not while mt76x2u is changing the channel. Whoever holds the lock can also be
+	 * waiting for this work to stop, so don't wait for it.
+	 */
+	if (!mutex_trylock(lock))
+		return;
+	mtnet_set_chains();
+	mtnet_set_amplifier();
+	mutex_unlock(lock);
 }
 
 static void mtnet_set_hw_address(void)
@@ -1169,7 +1251,7 @@ static void mtnet_button(struct work_struct *work)
 		spin_unlock_bh(&mtnet.lock);
 	}
 	mtnet_set_led(led);
-	mtnet_set_single_chain();
+	mtnet_set_radio();
 	mtnet_set_hw_address();
 
 	queue_delayed_work(mtnet.wq, &mtnet.button_work, msecs_to_jiffies(MTNET_BUTTON_MS));
@@ -1250,6 +1332,26 @@ static int mtnet_efuse_read(u16 addr, u8 *data)
 		put_unaligned_le32(val, data + i);
 	}
 	return 0;
+}
+
+static void mtnet_read_chains(void)
+{
+	u8 efuse[MTNET_EFUSE_BLOCK_LEN], conf;
+	int err;
+
+	/* As Microsoft's dongles */
+	mtnet.tx_chains = 1;
+	mtnet.rx_chains = 2;
+	err = mtnet_efuse_read(round_down(MTNET_EFUSE_NIC_CONF_0, MTNET_EFUSE_BLOCK_LEN), efuse);
+	if (err) {
+		netdev_warn(mtnet.ndev, "can't read the number of radio chains: %d\n", err);
+		return;
+	}
+	conf = efuse[MTNET_EFUSE_NIC_CONF_0 % MTNET_EFUSE_BLOCK_LEN];
+	mtnet.tx_chains = FIELD_GET(MTNET_EFUSE_TX_CHAINS, conf);
+	mtnet.rx_chains = FIELD_GET(MTNET_EFUSE_RX_CHAINS, conf);
+	netdev_dbg(mtnet.ndev, "radio chains: transmit %u, receive %u\n", mtnet.tx_chains,
+		   mtnet.rx_chains);
 }
 
 /* Used if the dongle's transmit power can't be read */
@@ -2157,6 +2259,44 @@ static void mtnet_unwrap_resume(struct usb_interface *intf)
 	drv->reset_resume = mtnet_orig_reset_resume;
 }
 
+/*
+ * What Microsoft's dongles need on the channel in use (see MTNET_REG_PIN_FUNCTION_0). The
+ * built-in one of the Surface Book 2 (091e) only has the amplifier for channels 36 to 48. On
+ * 149 to 165 it uses its second chain. The others use the first one everywhere, and don't
+ * receive on the second one on 2.4 GHz.
+ */
+static void mtnet_init_radio(void)
+{
+	bool surface = le16_to_cpu(mtnet.udev->descriptor.idProduct) == 0x091e;
+	u32 val;
+
+	mtnet.second_chain = false;
+	mtnet.amplifier_on = false;
+	mtnet.amplifier_pin = 0;
+	mtnet.tx_alc = 0;
+	if (mtnet_reg_read(MTNET_REG_ASIC_VERSION, &val) || val >> 16 != MTNET_ASIC_MICROSOFT)
+		return;
+
+	mtnet.tx_chains = 1;
+	if (active_channel <= 14) {
+		mtnet.tx_alc = MTNET_TX_ALC_2GHZ;
+		if (!surface) {
+			mtnet.amplifier_pin = MTNET_PIN_2GHZ;
+			mtnet.rx_chains = 1;
+		}
+	} else if (active_channel < 149) {
+		mtnet.tx_alc = MTNET_TX_ALC_5GHZ;
+		mtnet.amplifier_pin = MTNET_PIN_5GHZ_LOW;
+		if (surface)
+			mtnet.rx_chains = 1;
+	} else {
+		mtnet.tx_alc = MTNET_TX_ALC_5GHZ;
+		mtnet.second_chain = surface;
+		if (!surface)
+			mtnet.amplifier_pin = MTNET_PIN_5GHZ_HIGH;
+	}
+}
+
 static void mtnet_start(struct net_device *dev)
 {
 	if (READ_ONCE(mtnet.running))
@@ -2178,7 +2318,9 @@ static void mtnet_start(struct net_device *dev)
 	 * -110 until the dongle was replugged.
 	 */
 	mtnet_release_rom_semaphore();
+	mtnet_read_chains();
 	active_channel = mtnet_pick_channel();
+	mtnet_init_radio();
 	WRITE_ONCE(mtnet.intf, to_usb_interface(dev->dev.parent));
 	WRITE_ONCE(mtnet.running, true);
 	WRITE_ONCE(mtnet.reprobing, false);
@@ -2218,6 +2360,7 @@ static void mtnet_stop(void)
 	flush_workqueue(mtnet.wq);
 	for (i = 0; i < MTNET_MAX_CLIENTS; i++)
 		mtnet_remove_client(i);
+	mtnet_stop_amplifier();
 	mtnet_set_led(MTNET_LED_OFF);
 	mtnet_unwrap_resume(to_usb_interface(mtnet.ndev->dev.parent));
 	WRITE_ONCE(mtnet.intf, NULL);

@@ -1350,7 +1350,8 @@ static void mtnet_set_amplifier(void)
 		return;
 
 	netdev_dbg(mtnet.ndev, "turning on the amplifier\n");
-	if (val != mtnet.tx_alc)
+	/* If an earlier attempt failed halfway, it's our own setting already */
+	if (val != mtnet.tx_alc || !mtnet.amplifier_touched)
 		mtnet.saved_tx_alc = val;
 	mtnet.amplifier_touched = true;
 	mtnet.amplifier_on =

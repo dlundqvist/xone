@@ -217,6 +217,8 @@ struct mtnet_client {
 	u64 tx_pn;
 	u64 rx_pn;
 	unsigned long last_rx;
+	/* It has sent something since it associated */
+	bool active;
 	u64 last_reply_ns;
 	unsigned long last_stale;
 	unsigned long added;
@@ -663,25 +665,32 @@ static void mtnet_remove_address(const u8 *addr)
 	}
 }
 
-static void mtnet_associate(const u8 *addr, u16 resp_stype)
+static void mtnet_associate(const u8 *addr, bool again)
 {
 	/* Capability 0, xone's status code and association ID, then 8 zero bytes */
 	u8 body[14] = { 0x00, 0x00, 0x10, 0x01, 0x00, 0x0f };
+	u16 stype = again ? IEEE80211_STYPE_REASSOC_RESP : IEEE80211_STYPE_ASSOC_RESP;
 	struct mtnet_client *client;
 	int i, slot = -1;
-	bool stale;
+	bool restart;
 
 	/* A repeat request means the last answer was missed, so always answer */
-	mtnet_send_mgmt(IEEE80211_FTYPE_MGMT | resp_stype, addr, body, sizeof(body));
+	mtnet_send_mgmt(IEEE80211_FTYPE_MGMT | stype, addr, body, sizeof(body));
 
+	/*
+	 * Controllers reassociate when they lost the link for a moment, and go on with the
+	 * same key and packet numbers. When they associate, they start a new session. If it
+	 * has sent nothing since the last time, it's a repeat request.
+	 */
 	spin_lock_bh(&mtnet.lock);
 	client = mtnet_find(addr);
 	if (client)
 		client->last_rx = jiffies;
-	stale = client && client->aead;
+	restart = client && !again && client->active;
 	spin_unlock_bh(&mtnet.lock);
-	/* An association after key exchange means the client restarted its session */
-	if (stale) {
+	if (client && again)
+		netdev_dbg(mtnet.ndev, "%pM is back, keeping its session\n", addr);
+	if (restart) {
 		netdev_dbg(mtnet.ndev, "%pM restarted, resetting its session\n", addr);
 		mtnet_remove_address(addr);
 	} else if (client) {
@@ -735,10 +744,10 @@ static void mtnet_handle_event(struct work_struct *work)
 		mtnet_send_disassoc(evt->address);
 		break;
 	case IEEE80211_STYPE_ASSOC_REQ:
-		mtnet_associate(evt->address, IEEE80211_STYPE_ASSOC_RESP);
+		mtnet_associate(evt->address, false);
 		break;
 	case IEEE80211_STYPE_REASSOC_REQ:
-		mtnet_associate(evt->address, IEEE80211_STYPE_REASSOC_RESP);
+		mtnet_associate(evt->address, true);
 		break;
 	case MTNET_RESERVED_STYPE:
 		if (evt->cmd == MTNET_PAIR_REQ) {
@@ -909,6 +918,7 @@ static void mtnet_rx_data(struct sk_buff *skb, u8 *f, unsigned int len)
 		goto out;
 	}
 	client->last_rx = jiffies;
+	client->active = true;
 	/* Answer while the controller is still awake */
 	client->last_reply_ns = ktime_get_ns();
 	reply = true;

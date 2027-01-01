@@ -57,7 +57,17 @@ fi
 
 param=/sys/module/xone_mtnet/parameters/active_channel
 
-[ -d /sys/module/xone_mtnet ] || modprobe xone_mtnet || fail "can't load xone_mtnet"
+# Without xone_mtnet, the dongle would only be a Wi-Fi adapter that nobody uses, and
+# mt76x2u can crash the kernel at its third resume: the first leaves the lock for loading
+# the chip's firmware held, so the second fails and frees what the third uses. So take
+# the dongle off mt76x2u, until it's replugged
+if ! [ -d /sys/module/xone_mtnet ] && ! modprobe xone_mtnet; then
+	intf=$(basename "$(readlink -f "/sys/class/net/$iface/device")")
+	echo "$intf" 2>/dev/null > /sys/bus/usb/drivers/mt76x2u/unbind
+	[ -e "/sys/class/net/$iface" ] &&
+		fail "can't load xone_mtnet, and can't take the dongle off mt76x2u"
+	fail "can't load xone_mtnet, so the dongle is off. Replug it once that's fixed"
+fi
 # An older module, still loaded after an upgrade, only has the fixed channel
 [ -e "$param" ] || param=/sys/module/xone_mtnet/parameters/channel
 

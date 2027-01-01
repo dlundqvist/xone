@@ -136,6 +136,9 @@ Known limits:
 - Your country has to allow transmitting on the channel. While none is set (`country 00` in `iw reg get`), no 5 GHz
   channel does, so the module uses 2.4 GHz, which is untested. Set your country with `sudo iw reg set <country code>`
   and replug the dongle. If you set a channel that isn't allowed, the kernel log says so.
+- If `xone_mtnet` can't be loaded, for example because it isn't built for the running kernel, `xone-mtnet-setup` takes the
+  dongle off `mt76x2u`, which can crash the kernel on its own when the computer wakes up. Once the module loads, replug
+  the dongle.
 - More than one dongle isn't supported.
 - The built-in dongles (`045e:02f9`, `045e:091e`) are untested with `xone_mtnet`.
 - Waking takes up to about 10 seconds longer than the controller's normal connection time, because the dongle checks

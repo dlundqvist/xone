@@ -2301,6 +2301,8 @@ static void mtnet_quiesce(void)
 {
 	cancel_delayed_work_sync(&mtnet.button_work);
 	cancel_delayed_work_sync(&mtnet.timeout_work);
+	/* Events that came in before the radio stopped. Nothing is received from then on */
+	flush_workqueue(mtnet.wq);
 }
 
 /*

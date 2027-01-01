@@ -299,8 +299,9 @@ static struct {
 	enum mtnet_led led;
 	bool button_down;
 	struct packet_type ptype;
-	/* The pairing flag in the beacon that the chip sends */
-	bool beacon_pairing;
+	/* Whether the chip sends beacons, the pairing flag in them, and the last error */
+	bool beacon_on, beacon_pairing;
+	int beacon_err;
 	struct delayed_work timeout_work;
 	struct work_struct poweroff_work;
 	struct workqueue_struct *wq;
@@ -1498,8 +1499,8 @@ static int mtnet_start_beacon(void)
 		err = mtnet_reg_rmw(MTNET_REG_BEACON_TIME_CFG,
 				    MTNET_BEACON_TIME_INTVAL | MTNET_BEACON_TIME_EN,
 				    (MTNET_BEACON_TU << 4) | MTNET_BEACON_TIME_EN);
-	if (!err)
-		mtnet.beacon_pairing = pair;
+	mtnet.beacon_on = !err;
+	mtnet.beacon_pairing = pair;
 	return err;
 }
 
@@ -1507,6 +1508,26 @@ static void mtnet_stop_beacon(void)
 {
 	mtnet_reg_rmw(MTNET_REG_BEACON_TIME_CFG, BIT(16) | BIT(19) | BIT(20), 0);
 	mtnet_reg_write(MTNET_REG_BCN_BYPASS_MASK, 0xffffffff);
+	mtnet.beacon_on = false;
+}
+
+/* Called repeatedly, so if starting the beacon fails, it's tried again until it works */
+static void mtnet_update_beacon(void)
+{
+	int err;
+
+	if (mtnet.beacon_on && READ_ONCE(pairing) == mtnet.beacon_pairing)
+		return;
+	err = mtnet_set_tx_config();
+	if (!err)
+		err = mtnet_start_beacon();
+	if (err && !mtnet.beacon_err)
+		netdev_warn(mtnet.ndev,
+			    "can't start the beacon, so controllers won't find the dongle: %d\n",
+			    err);
+	else if (!err && mtnet.beacon_err)
+		netdev_info(mtnet.ndev, "the beacon has started now\n");
+	mtnet.beacon_err = err;
 }
 
 static void mtnet_set_led(enum mtnet_led led)
@@ -1561,8 +1582,7 @@ static void mtnet_button(struct work_struct *work)
 		spin_unlock_bh(&mtnet.lock);
 	}
 	mtnet_set_led(led);
-	if (READ_ONCE(pairing) != mtnet.beacon_pairing)
-		mtnet_start_beacon();
+	mtnet_update_beacon();
 	mtnet_set_radio();
 	mtnet_set_hw_address();
 
@@ -2569,8 +2589,6 @@ static void mtnet_init_radio(void)
 
 static void mtnet_start(struct net_device *dev)
 {
-	int err;
-
 	if (READ_ONCE(mtnet.running))
 		return;
 	dev_hold(dev);
@@ -2579,6 +2597,8 @@ static void mtnet_start(struct net_device *dev)
 	mtnet.cmd_ep = mtnet_cmd_endpoint(to_usb_interface(dev->dev.parent));
 	mtnet.led = MTNET_LED_UNSET;
 	mtnet.button_down = false;
+	mtnet.beacon_on = false;
+	mtnet.beacon_err = 0;
 	mtnet.wow_armed = false;
 	mtnet.gate_installed = false;
 	mtnet.tx_blocked = false;
@@ -2600,12 +2620,7 @@ static void mtnet_start(struct net_device *dev)
 	WRITE_ONCE(mtnet.reprobing, false);
 	mtnet_wrap_resume(to_usb_interface(dev->dev.parent));
 	dev_add_pack(&mtnet.ptype);
-	err = mtnet_set_tx_config();
-	if (!err)
-		err = mtnet_start_beacon();
-	if (err)
-		netdev_warn(dev, "can't start the beacon, so controllers won't find the dongle: %d\n",
-			    err);
+	mtnet_update_beacon();
 	queue_delayed_work(mtnet.wq, &mtnet.timeout_work, HZ);
 	queue_delayed_work(mtnet.wq, &mtnet.button_work, 0);
 	netdev_info(dev, "Xbox wireless transport on channel %d\n", active_channel);

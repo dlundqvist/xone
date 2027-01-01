@@ -464,7 +464,7 @@ static int mtnet_submit_buffer(struct gip_adapter *adap, struct gip_adapter_buff
 		return 0;
 	}
 	if (skb_queue_len(&client->txq) >= MTNET_TXQ_MAX) {
-		kfree_skb(skb);
+		dev_kfree_skb_any(skb);
 		return -ENOSPC;
 	}
 	skb_put(skb, buf->length);
@@ -541,8 +541,7 @@ static bool mtnet_send_audio(struct mtnet_client *client)
 /*
  * Sends the queued packets, and returns false if there were none. Called with
  * mtnet.lock held until they're handed to mac80211, so that packet numbers go out
- * in order. Bottom halves must be off as well: transmitting turns them back on,
- * which could otherwise run mtnet_rx() here, waiting for the same lock.
+ * in order.
  */
 static bool mtnet_send_queue(struct mtnet_client *client)
 {
@@ -560,12 +559,10 @@ static bool mtnet_send_queue(struct mtnet_client *client)
 static void mtnet_keepalive(struct work_struct *work)
 {
 	u8 addrs[MTNET_MAX_CLIENTS][ETH_ALEN];
-	unsigned long flags;
 	int i, count = 0;
 	u64 now, quiet;
 
-	local_bh_disable();
-	spin_lock_irqsave(&mtnet.lock, flags);
+	spin_lock_bh(&mtnet.lock);
 	now = ktime_get_ns();
 	for (i = 0; i < MTNET_MAX_CLIENTS; i++) {
 		struct mtnet_client *client = mtnet.clients[i];
@@ -579,8 +576,7 @@ static void mtnet_keepalive(struct work_struct *work)
 			continue;
 		ether_addr_copy(addrs[count++], client->address);
 	}
-	spin_unlock_irqrestore(&mtnet.lock, flags);
-	local_bh_enable();
+	spin_unlock_bh(&mtnet.lock);
 
 	for (i = 0; i < count; i++)
 		mtnet_send_null(addrs[i]);
@@ -591,7 +587,6 @@ static int mtnet_set_encryption_key(struct gip_adapter *adap, u8 *key, int len)
 {
 	struct mtnet_client *client = dev_get_drvdata(&adap->dev);
 	struct crypto_aead *aead, *old;
-	unsigned long flags;
 	int err;
 
 	if (len != MTNET_KEY_LEN)
@@ -607,13 +602,13 @@ static int mtnet_set_encryption_key(struct gip_adapter *adap, u8 *key, int len)
 		return err;
 	}
 	/* Transmit and receive both use the key and packet numbers under the lock */
-	spin_lock_irqsave(&mtnet.lock, flags);
+	spin_lock_bh(&mtnet.lock);
 	old = client->aead;
 	client->aead = aead;
 	/* Starts where the hardware key setup starts its IV: packet number 1 */
 	client->tx_pn = 1;
 	client->rx_pn = 0;
-	spin_unlock_irqrestore(&mtnet.lock, flags);
+	spin_unlock_bh(&mtnet.lock);
 	if (old)
 		crypto_free_aead(old);
 	netdev_dbg(mtnet.ndev, "encryption key set for %pM\n", client->address);
@@ -629,12 +624,11 @@ static struct gip_adapter_ops mtnet_adapter_ops = {
 static void mtnet_remove_client(int index)
 {
 	struct mtnet_client *client;
-	unsigned long flags;
 
-	spin_lock_irqsave(&mtnet.lock, flags);
+	spin_lock_bh(&mtnet.lock);
 	client = mtnet.clients[index];
 	mtnet.clients[index] = NULL;
-	spin_unlock_irqrestore(&mtnet.lock, flags);
+	spin_unlock_bh(&mtnet.lock);
 	if (!client)
 		return;
 	netdev_dbg(mtnet.ndev, "client %pM removed\n", client->address);
@@ -657,15 +651,14 @@ static void mtnet_send_disassoc(const u8 *addr)
 
 static void mtnet_remove_address(const u8 *addr)
 {
-	unsigned long flags;
 	int i;
 
 	for (i = 0; i < MTNET_MAX_CLIENTS; i++) {
 		bool match;
 
-		spin_lock_irqsave(&mtnet.lock, flags);
+		spin_lock_bh(&mtnet.lock);
 		match = mtnet.clients[i] && ether_addr_equal(mtnet.clients[i]->address, addr);
-		spin_unlock_irqrestore(&mtnet.lock, flags);
+		spin_unlock_bh(&mtnet.lock);
 		if (match)
 			mtnet_remove_client(i);
 	}
@@ -676,19 +669,18 @@ static void mtnet_associate(const u8 *addr, u16 resp_stype)
 	/* Capability 0, xone's status code and association ID, then 8 zero bytes */
 	u8 body[14] = { 0x00, 0x00, 0x10, 0x01, 0x00, 0x0f };
 	struct mtnet_client *client;
-	unsigned long flags;
 	int i, slot = -1;
 	bool stale;
 
 	/* A repeat request means the last answer was missed, so always answer */
 	mtnet_send_mgmt(IEEE80211_FTYPE_MGMT | resp_stype, addr, body, sizeof(body));
 
-	spin_lock_irqsave(&mtnet.lock, flags);
+	spin_lock_bh(&mtnet.lock);
 	client = mtnet_find(addr);
 	if (client)
 		client->last_rx = jiffies;
 	stale = client && client->aead;
-	spin_unlock_irqrestore(&mtnet.lock, flags);
+	spin_unlock_bh(&mtnet.lock);
 	/* An association after key exchange means the client restarted its session */
 	if (stale) {
 		netdev_dbg(mtnet.ndev, "%pM restarted, resetting its session\n", addr);
@@ -720,9 +712,9 @@ static void mtnet_associate(const u8 *addr, u16 resp_stype)
 	}
 	dev_set_drvdata(&client->adapter->dev, client);
 
-	spin_lock_irqsave(&mtnet.lock, flags);
+	spin_lock_bh(&mtnet.lock);
 	mtnet.clients[slot] = client;
-	spin_unlock_irqrestore(&mtnet.lock, flags);
+	spin_unlock_bh(&mtnet.lock);
 	netdev_dbg(mtnet.ndev, "client %pM added\n", addr);
 }
 
@@ -785,16 +777,15 @@ static void mtnet_enable_encryption(const u8 *addr)
 {
 	static const u8 enc_data[] = { MTNET_RESERVED_STYPE, MTNET_ENABLE_ENCRYPTION, 0x00, 0x00 };
 	struct mtnet_client *client;
-	unsigned long flags;
 
 	netdev_dbg(mtnet.ndev, "encryption request from %pM\n", addr);
 	mtnet_send_mgmt(IEEE80211_FTYPE_MGMT | MTNET_RESERVED_STYPE, addr, enc_data,
 			sizeof(enc_data));
-	spin_lock_irqsave(&mtnet.lock, flags);
+	spin_lock_bh(&mtnet.lock);
 	client = mtnet_find(addr);
 	if (client && client->aead)
 		client->encryption_enabled = true;
-	spin_unlock_irqrestore(&mtnet.lock, flags);
+	spin_unlock_bh(&mtnet.lock);
 }
 
 static void mtnet_stale_session(struct mtnet_client *client)
@@ -898,7 +889,6 @@ static void mtnet_rx_data(struct sk_buff *skb, u8 *f, unsigned int len)
 	u16 fc = get_unaligned_le16(f);
 	const u8 *addr2 = f + 10;
 	struct mtnet_client *client;
-	unsigned long flags;
 	u8 *payload = f + MTNET_QOS_HDR_LEN;
 	unsigned int plen;
 	bool reply = false;
@@ -908,7 +898,7 @@ static void mtnet_rx_data(struct sk_buff *skb, u8 *f, unsigned int len)
 		return;
 	plen = len - MTNET_QOS_HDR_LEN;
 
-	spin_lock_irqsave(&mtnet.lock, flags);
+	spin_lock_bh(&mtnet.lock);
 	client = mtnet_find(addr2);
 	if (!client) {
 		/* Encrypted data from a client we don't know: it thinks it's still connected */
@@ -966,7 +956,7 @@ out:
 	/* Anything queued, including what GIP just answered, replaces the QoS Null */
 	if (reply && mtnet_send_queue(client))
 		reply = false;
-	spin_unlock_irqrestore(&mtnet.lock, flags);
+	spin_unlock_bh(&mtnet.lock);
 	if (reply)
 		mtnet_send_null(addr2);
 }
@@ -1155,7 +1145,6 @@ static void mtnet_set_led(enum mtnet_led led)
 static void mtnet_button(struct work_struct *work)
 {
 	enum mtnet_led led = MTNET_LED_OFF;
-	unsigned long flags;
 	u32 val;
 	int i;
 
@@ -1173,11 +1162,11 @@ static void mtnet_button(struct work_struct *work)
 	if (READ_ONCE(pairing)) {
 		led = MTNET_LED_BLINK;
 	} else {
-		spin_lock_irqsave(&mtnet.lock, flags);
+		spin_lock_bh(&mtnet.lock);
 		for (i = 0; i < MTNET_MAX_CLIENTS; i++)
 			if (mtnet.clients[i])
 				led = MTNET_LED_ON;
-		spin_unlock_irqrestore(&mtnet.lock, flags);
+		spin_unlock_bh(&mtnet.lock);
 	}
 	mtnet_set_led(led);
 	mtnet_set_single_chain();
@@ -1345,7 +1334,6 @@ static int mtnet_pick_channel(void)
 /* Replaces the lost-client event Microsoft's firmware sends */
 static void mtnet_timeout(struct work_struct *work)
 {
-	unsigned long flags;
 	int i;
 
 	mtnet_check_channel();
@@ -1364,7 +1352,7 @@ static void mtnet_timeout(struct work_struct *work)
 		u8 addr[ETH_ALEN];
 		bool expired, stalled = false;
 
-		spin_lock_irqsave(&mtnet.lock, flags);
+		spin_lock_bh(&mtnet.lock);
 		expired = mtnet.clients[i] &&
 			  time_after(jiffies, mtnet.clients[i]->last_rx +
 					      msecs_to_jiffies(MTNET_CLIENT_TIMEOUT_MS));
@@ -1395,7 +1383,7 @@ static void mtnet_timeout(struct work_struct *work)
 				gip_power_off_adapter(c->adapter);
 			}
 		}
-		spin_unlock_irqrestore(&mtnet.lock, flags);
+		spin_unlock_bh(&mtnet.lock);
 		if (expired)
 			mtnet_remove_client(i);
 		if (stalled) {
@@ -1991,44 +1979,41 @@ static void mtnet_wait_for_reprobe(void)
 /* Under the lock, as the receive path can remove an adapter's GIP client */
 static void mtnet_power_off_clients(struct work_struct *work)
 {
-	unsigned long flags;
 	int i;
 
-	spin_lock_irqsave(&mtnet.lock, flags);
+	spin_lock_bh(&mtnet.lock);
 	for (i = 0; i < MTNET_MAX_CLIENTS; i++)
 		if (mtnet.clients[i])
 			gip_power_off_adapter(mtnet.clients[i]->adapter);
-	spin_unlock_irqrestore(&mtnet.lock, flags);
+	spin_unlock_bh(&mtnet.lock);
 }
 
 static bool mtnet_has_clients(void)
 {
-	unsigned long flags;
 	bool any = false;
 	int i;
 
-	spin_lock_irqsave(&mtnet.lock, flags);
+	spin_lock_bh(&mtnet.lock);
 	for (i = 0; i < MTNET_MAX_CLIENTS; i++)
 		if (mtnet.clients[i])
 			any = true;
-	spin_unlock_irqrestore(&mtnet.lock, flags);
+	spin_unlock_bh(&mtnet.lock);
 	return any;
 }
 
 /* True while any client was heard from within the last MTNET_PWR_OFF_QUIET_MS */
 static bool mtnet_clients_awake(void)
 {
-	unsigned long flags;
 	bool awake = false;
 	int i;
 
-	spin_lock_irqsave(&mtnet.lock, flags);
+	spin_lock_bh(&mtnet.lock);
 	for (i = 0; i < MTNET_MAX_CLIENTS; i++)
 		if (mtnet.clients[i] &&
 		    time_before(jiffies, mtnet.clients[i]->last_rx +
 					 msecs_to_jiffies(MTNET_PWR_OFF_QUIET_MS)))
 			awake = true;
-	spin_unlock_irqrestore(&mtnet.lock, flags);
+	spin_unlock_bh(&mtnet.lock);
 	return awake;
 }
 
@@ -2212,7 +2197,6 @@ static void mtnet_start(struct net_device *dev)
 static void mtnet_stop(void)
 {
 	u8 addrs[MTNET_MAX_CLIENTS][ETH_ALEN];
-	unsigned long flags;
 	int i, count = 0;
 
 	if (!READ_ONCE(mtnet.running))
@@ -2220,11 +2204,11 @@ static void mtnet_stop(void)
 	WRITE_ONCE(mtnet.running, false);
 	dev_remove_pack(&mtnet.ptype);
 	/* Event work still queued on mtnet.wq can free clients meanwhile */
-	spin_lock_irqsave(&mtnet.lock, flags);
+	spin_lock_bh(&mtnet.lock);
 	for (i = 0; i < MTNET_MAX_CLIENTS; i++)
 		if (mtnet.clients[i])
 			ether_addr_copy(addrs[count++], mtnet.clients[i]->address);
-	spin_unlock_irqrestore(&mtnet.lock, flags);
+	spin_unlock_bh(&mtnet.lock);
 	for (i = 0; i < count; i++)
 		mtnet_send_disassoc(addrs[i]);
 	hrtimer_cancel(&mtnet.beacon_timer);

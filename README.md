@@ -142,8 +142,8 @@ Known limits:
   for a controller about every 10 seconds while the computer sleeps.
 - Wake on wireless relies on a small patch to Mediatek's firmware in the dongle's memory that is specific to the
   firmware build in `linux-firmware`.
-- Only the Elite Series 1 (1698), Xbox One S (1708) and Xbox Series X|S (1914) controllers have been tested, each with a
-  headset plugged into it. Headsets that connect to the dongle themselves are untested.
+- Only the Xbox One (`045e:02dd`), Elite Series 1 (1698), Xbox One S (1708) and Xbox Series X|S (1914) controllers have
+  been tested, each with a headset plugged into it. Headsets that connect to the dongle themselves are untested.
 
 ## Releases
 

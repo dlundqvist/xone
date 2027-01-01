@@ -70,6 +70,84 @@ Always update your Xbox devices to the latest firmware version!
 - [x] Xbox One Chatpad
 - [ ] Third party racing wheels (Thrustmaster, Logitech, etc.)
 
+## Wireless dongle without Microsoft's firmware
+
+By default, `xone_dongle` runs the wireless dongles on Microsoft's firmware. Alternatively, all of them, old (`045e:02e6`)
+and new (`045e:02fe`), and the ones built into some laptops (`045e:02f9` in some ASUS and Lenovo laptops, `045e:091e` in
+the Surface Book 2), can run on the kernel's `mt76x2u` driver and Mediatek's firmware from `linux-firmware`, through the
+`xone_mtnet` module. That needs no firmware from Microsoft, and connected controllers can wake the computer. It's newer
+and less tested. To use it, install `iw`, and then `xone` with `XONE_MTNET=1`:
+
+```
+sudo make install XONE_MTNET=1
+```
+
+This works with `install-dongle` and `install-debug` too. Replug the dongle afterwards, or reboot for a built-in one. To
+go back, install again without `XONE_MTNET=1`.
+
+`XONE_MTNET=1` makes `xone_dongle` leave the dongles alone unless its `ms_firmware` module parameter is set. Packages can
+pass it to the module build, and have to install `xone-mtnet-setup`, `70-xone-mtnet.rules` and `modprobe.conf` from
+`install/mtnet` as well, instead of `install/modprobe.conf`, which blacklists `mt76x2u`. To use Microsoft's firmware with
+such a build, download it with `install/firmware.sh`, create `/etc/modprobe.d/xone-ms-firmware.conf` with these lines, and
+reboot:
+
+```
+options xone_dongle ms_firmware=1
+blacklist mt76x2u
+```
+
+The dongle's button and LED work as usual: press the button to start pairing, and the LED blinks while pairing, stays
+on while a controller is connected, and is off otherwise.
+
+Connected controllers are turned off when the computer goes to sleep, and after 15 minutes without input (moving a
+stick or trigger, pressing a button, or headset audio). Two module parameters control the idle power-off, and both
+take effect immediately when changed:
+
+- `idle_poweroff`: `Y` (default) or `N`. With `N`, controllers stay on however long they're idle. Idle time doesn't
+  build up while it's off, so turning it back on doesn't immediately power off a controller left idle meanwhile.
+- `idle_timeout`: the idle time in minutes (default 15).
+
+```
+# keep controllers on while idle, for the running module
+echo N | sudo tee /sys/module/xone_mtnet/parameters/idle_poweroff
+
+# turn them off after 30 minutes instead
+echo Y | sudo tee /sys/module/xone_mtnet/parameters/idle_poweroff
+echo 30 | sudo tee /sys/module/xone_mtnet/parameters/idle_timeout
+
+# make it the default from the next boot
+echo 'options xone_mtnet idle_poweroff=N' | sudo tee /etc/modprobe.d/xone-mtnet-idle.conf
+```
+
+### Wake on wireless
+
+With `xone_mtnet`, turning on a paired controller wakes the computer from suspend (the `wake` module parameter, on by
+default). It works with whichever sleep mode the system uses, s2idle or S3 (deep), and has been tested with both. For
+S3 the motherboard has to keep the USB port powered while asleep and allow USB devices to wake it; on some boards that
+is a firmware setup option. After waking, the dongle is re-probed and the controller reconnects within a few seconds.
+
+Known limits:
+
+- The module uses the channel the dongle has the most transmit power on, preferring 5 GHz, and stays on it: it doesn't
+  look for a quiet channel. If yours is busy, controllers can keep dropping or fail to connect, and headset audio can
+  cut out. Set another one with `xone_mtnet.channel`, for example `153`. Valid channels are `1`, `6`, `11`, `36`, `40`,
+  `44`, `48`, `149`, `153`, `157`, `161` and `165`; `0` (the default) is the automatic choice. The channel in use is
+  in `/sys/module/xone_mtnet/parameters/active_channel`.
+- Your country has to allow transmitting on the channel. While none is set (`country 00` in `iw reg get`), no 5 GHz
+  channel does, so the module uses 2.4 GHz, which is untested. Set your country with `sudo iw reg set <country code>`
+  and replug the dongle. If you set a channel that isn't allowed, the kernel log says so.
+- If `xone_mtnet` can't be loaded, for example because it isn't built for the running kernel, `xone-mtnet-setup` takes the
+  dongle off `mt76x2u`, which can crash the kernel on its own when the computer wakes up. Once the module loads, replug
+  the dongle.
+- More than one dongle isn't supported.
+- The built-in dongles (`045e:02f9`, `045e:091e`) are untested with `xone_mtnet`.
+- Waking takes up to about 10 seconds longer than the controller's normal connection time, because the dongle checks
+  for a controller about every 10 seconds while the computer sleeps.
+- Wake on wireless relies on a small patch to Mediatek's firmware in the dongle's memory that is specific to the
+  firmware build in `linux-firmware`.
+- Only the Xbox One (`045e:02dd`), Elite Series 1 (1698), Xbox One S (1708) and Xbox Series X|S (1914) controllers have
+  been tested, each with a headset plugged into it. Headsets that connect to the dongle themselves are untested.
+
 ## Releases
 
 [![Packaging status](https://repology.org/badge/vertical-allrepos/xone.svg?exclude_unsupported=1)](https://repology.org/project/xone/versions)
@@ -137,6 +215,7 @@ The second `insmod` fails if a test fails.
 - DKMS
 - curl (for firmware download)
 - bsdtar (for firmware extraction)
+- iw (only for `XONE_MTNET=1`, see *Wireless dongle without Microsoft's firmware*)
 - For SecureBoot-enabled systems see [SecureBoot dkms guide](https://github.com/dell/dkms#secure-boot)
 
 ### Guide
@@ -272,7 +351,12 @@ You can enable (`1`) or disable (`0`) the pairing using the following command:
 echo 1 | sudo tee /sys/bus/usb/drivers/xone-dongle/*/pairing
 ```
 
+With `xone_mtnet`, use `/sys/module/xone_mtnet/parameters/pairing` instead. Pairing mode ends by itself after 60 seconds
+or when a controller pairs.
+
 ### Number of active clients and forcing poweroff
+
+Not available with `xone_mtnet`.
 
 ```
 # show the number of connected controllers and their indices

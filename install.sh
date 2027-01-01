@@ -4,6 +4,7 @@ set -eu
 
 debug=0
 dongle_only=0
+mtnet=0
 
 for arg in "$@"; do
     case "$arg" in
@@ -13,9 +14,12 @@ for arg in "$@"; do
         --dongle-only)
             dongle_only=1
             ;;
+        --mtnet)
+            mtnet=1
+            ;;
         *)
             echo "Unknown option: $arg" >&2
-            echo "Usage: $0 [--debug] [--dongle-only]" >&2
+            echo "Usage: $0 [--debug] [--dongle-only] [--mtnet]" >&2
             exit 1
             ;;
     esac
@@ -28,6 +32,11 @@ fi
 
 if ! [ -x "$(command -v dkms)" ]; then
     echo 'This script requires DKMS!' >&2
+    exit 1
+fi
+
+if [ "$mtnet" -eq 1 ] && ! [ -x "$(command -v iw)" ]; then
+    echo 'xone_mtnet requires iw!' >&2
     exit 1
 fi
 
@@ -78,6 +87,10 @@ if [ "$dongle_only" -eq 1 ]; then
     sed -i "/\\[$wired_idx\\]=/d" "$source/dkms.conf"
 fi
 
+if [ "$mtnet" -eq 1 ]; then
+    sed -i '1i XONE_MTNET := 1' "$source/Kbuild"
+fi
+
 if [ "$debug" -eq 1 ]; then
     echo 'ccflags-y += -DDEBUG' >> "$source/Kbuild"
 fi
@@ -95,8 +108,15 @@ if dkms install -m xone -v "$version" --force; then
         fi
     fi
 
+    if [ "$mtnet" -eq 1 ]; then
+        # Replaces the blacklist too: the dongle runs on mt76x2u
+        if [ "$dongle_only" -eq 1 ]; then
+            ./install/mtnet/install.sh --dongle-only
+        else
+            ./install/mtnet/install.sh
+        fi
     # Avoid conflicts between mt76x2u and xone
-    if lsmod | grep -q '^mt76x2u'; then
+    elif lsmod | grep -q '^mt76x2u'; then
         modprobe -r mt76x2u
     fi
 else

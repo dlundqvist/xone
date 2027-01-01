@@ -23,6 +23,15 @@ static ushort fw_override_pid;
 MODULE_PARM_DESC(fw_override, "Use firmware for the provided product ID instead of the one detected automatically");
 module_param_named(fw_override, fw_override_pid, ushort, 0600);
 
+/* built with XONE_MTNET=1, mt76x2u and xone_mtnet get the dongles instead */
+#ifdef XONE_MTNET_DEFAULT
+static bool ms_firmware;
+#else
+static bool ms_firmware = true;
+#endif
+MODULE_PARM_DESC(ms_firmware, "Run the dongles on Microsoft's firmware, instead of leaving them to mt76x2u and xone_mtnet");
+module_param(ms_firmware, bool, 0644);
+
 #define XONE_DONGLE_NUM_IN_URBS 12
 #define XONE_DONGLE_NUM_OUT_URBS 12
 
@@ -1876,6 +1885,10 @@ static int xone_dongle_probe(struct usb_interface *intf,
 {
 	struct xone_dongle *dongle;
 	int err;
+
+	/* leave the dongle to mt76x2u and xone_mtnet */
+	if (!ms_firmware)
+		return -ENODEV;
 
 	dongle = devm_kzalloc(&intf->dev, sizeof(*dongle), GFP_KERNEL);
 	if (!dongle)

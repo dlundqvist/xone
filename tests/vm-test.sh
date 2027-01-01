@@ -35,7 +35,7 @@ cd "$WORK_DIR"
 
 KVER="$(uname -r)"
 run_logged /tmp/apt.log env DEBIAN_FRONTEND=noninteractive bash -c \
-    "apt-get update && apt-get install -y --no-install-recommends dkms build-essential linux-headers-$KVER linux-modules-extra-$KVER"
+    "apt-get update && apt-get install -y --no-install-recommends dkms build-essential linux-headers-$KVER linux-modules-extra-$KVER iw"
 
 # 1. Dongle-only DKMS install preserves in-tree xpad.
 run_logged /tmp/install-dongle.log ./install.sh --dongle-only
@@ -79,16 +79,42 @@ wired_line=$(grep -n '^xone_wired ' /proc/modules | cut -d: -f1)
 test "$xpad_line" -lt "$wired_line"
 assert_not is_loaded mt76x2u
 
-# 3. Uninstall removes DKMS modules and blacklist.
+# the dongles are on xone_dongle by default
+test "$(cat /sys/module/xone_dongle/parameters/ms_firmware)" = Y
+assert_not is_loaded xone_mtnet
+test ! -e /etc/udev/rules.d/70-xone-mtnet.rules
+
+# 3. With --mtnet, the dongles are left to mt76x2u and xone_mtnet.
+run_logged /tmp/install-mtnet.log ./install.sh --mtnet
+test -x /usr/libexec/xone-mtnet-setup
+grep -q '02e6|02fe|02f9|091e' /etc/udev/rules.d/70-xone-mtnet.rules
+grep -qx 'softdep xpad pre: xone_wired' /etc/modprobe.d/xone-blacklist.conf
+assert_not grep -q '^blacklist' /etc/modprobe.d/xone-blacklist.conf
+modprobe -b "$DONGLE_ALIAS"
+is_loaded mt76x2u
+is_loaded xone_mtnet
+test "$(cat /sys/module/xone_dongle/parameters/ms_firmware)" = N
+# without an interface for it, the setup script fails rather than touching anything
+assert_not /usr/libexec/xone-mtnet-setup 999999 2>/dev/null
+
+# 4. The same for a dongle-only install, which leaves xpad alone.
+run_logged /tmp/install-mtnet-dongle.log ./install.sh --mtnet --dongle-only
+modinfo xone_mtnet >/dev/null
+assert_not modinfo xone_wired >/dev/null 2>&1
+test ! -e /etc/modprobe.d/xone-blacklist.conf
+
+# 5. Uninstall removes DKMS modules and blacklist.
 run_logged /tmp/uninstall.log ./uninstall.sh --no-firmware
 status=$(dkms status xone)
 test -z "$status"
 test ! -e /etc/modprobe.d/xone-blacklist.conf
+test ! -e /etc/udev/rules.d/70-xone-mtnet.rules
+test ! -e /usr/libexec/xone-mtnet-setup
 modules=$(find /lib/modules/ -name 'xone_*.ko*')
 test -z "$modules"
 assert_not grep '^xone_' /proc/modules
 
-# 4. make load / make unload switches cleanly between default and XONE_WIRED=0.
+# 6. make load / make unload switches cleanly between default and XONE_WIRED=0.
 run_logged /tmp/make-default.log make
 modprobe xpad
 modinfo -F depends xone_*.ko | tr ',' '\n' | grep -vE '^(xone_|$)' | sort -u | xargs -r modprobe -a

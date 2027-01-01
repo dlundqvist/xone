@@ -25,14 +25,23 @@ test:
 remove: clean
 	./uninstall.sh
 
+# XONE_MTNET=1 runs the dongle on mt76x2u, which needs no firmware from Microsoft
+ifeq ($(XONE_MTNET),1)
+INSTALL_ARGS := --mtnet
+INSTALL_FIRMWARE := true
+else
+INSTALL_ARGS :=
+INSTALL_FIRMWARE := ./install/firmware.sh --skip-disclaimer
+endif
+
 install: clean
-	./install.sh
-	./install/firmware.sh --skip-disclaimer
+	./install.sh $(INSTALL_ARGS)
+	$(INSTALL_FIRMWARE)
 
 install-dongle: clean
-	./install.sh --dongle-only
-	./install/firmware.sh --skip-disclaimer
+	./install.sh --dongle-only $(INSTALL_ARGS)
+	$(INSTALL_FIRMWARE)
 
 install-debug: clean
-	./install.sh --debug
-	./install/firmware.sh --skip-disclaimer
+	./install.sh --debug $(INSTALL_ARGS)
+	$(INSTALL_FIRMWARE)

@@ -1,0 +1,124 @@
+#!/bin/sh
+# Prepares an Xbox wireless dongle's mt76x2u interface for xone_mtnet, which
+# attaches when the interface comes up. Run by udev, either with the
+# interface's index when it appears (its name may have changed since udev read
+# the rule), with "rfkill <name>" when the dongle's radio was blocked, or with
+# "bind <product ID>" when a built-in dongle appears, which mt76x2u doesn't list.
+#
+# mt76x2u registers the dongle as a Wi-Fi radio, so turning Wi-Fi off in
+# NetworkManager, or systemd-rfkill restoring that at boot, soft-blocks it
+# like any other, and a blocked interface goes down and can't come back up.
+# The dongle isn't used for Wi-Fi, so this unblocks its own radio (only that
+# one) and sets the interface up again.
+set -u
+
+iface=
+
+log() {
+	logger -t xone-mtnet -p user.err -- "$*" 2>/dev/null
+	echo "xone-mtnet-setup: $*" >&2
+}
+
+fail() {
+	log "${iface:-?}: $*"
+	exit 1
+}
+
+if [ "${1:-}" = bind ]; then
+	iface=${2:-}
+	case $iface in
+	02f9|091e) ;;
+	*) fail "not a built-in dongle" ;;
+	esac
+	# xone_dongle.ms_firmware=1 keeps it on Microsoft's firmware
+	modprobe xone_dongle 2>/dev/null
+	[ "$(cat /sys/module/xone_dongle/parameters/ms_firmware 2>/dev/null)" = Y ] && exit 0
+	modprobe mt76x2u || fail "can't load mt76x2u"
+	# Already added: the kernel matched the dongle against it when it appeared
+	grep -qix "045e $iface" /sys/bus/usb/drivers/mt76x2u/new_id 2>/dev/null && exit 0
+	echo "045e $iface" > /sys/bus/usb/drivers/mt76x2u/new_id ||
+		fail "can't add the dongle's ID to mt76x2u"
+	exit 0
+fi
+
+if [ "${1:-}" = rfkill ]; then
+	for dir in /sys/class/net/*/phy80211/"${2:-}"; do
+		[ -e "$dir" ] || continue
+		iface=$(basename "$(dirname "$(dirname "$dir")")")
+		break
+	done
+	# No interface: the dongle is going away
+	[ -n "$iface" ] || exit 0
+else
+	path=$(grep -lx "${1:-}" /sys/class/net/*/ifindex 2>/dev/null) ||
+		fail "no interface with index ${1:-}"
+	iface=$(basename "$(dirname "$path")")
+fi
+
+param=/sys/module/xone_mtnet/parameters/active_channel
+
+# Without xone_mtnet, the dongle would only be a Wi-Fi adapter that nobody uses, and
+# mt76x2u can crash the kernel at its third resume: the first leaves the lock for loading
+# the chip's firmware held, so the second fails and frees what the third uses. So take
+# the dongle off mt76x2u, until it's replugged
+if ! [ -d /sys/module/xone_mtnet ] && ! modprobe xone_mtnet; then
+	intf=$(basename "$(readlink -f "/sys/class/net/$iface/device")")
+	echo "$intf" 2>/dev/null > /sys/bus/usb/drivers/mt76x2u/unbind
+	[ -e "/sys/class/net/$iface" ] &&
+		fail "can't load xone_mtnet, and can't take the dongle off mt76x2u"
+	fail "can't load xone_mtnet, so the dongle is off. Replug it once that's fixed"
+fi
+# An older module, still loaded after an upgrade, only has the fixed channel
+[ -e "$param" ] || param=/sys/module/xone_mtnet/parameters/channel
+
+# A dongle plugged in while Wi-Fi is off runs this twice at once (the
+# interface appears and its radio is blocked), and the two runs would undo each
+# other's steps: take turns, and skip what the other run already did
+exec 9>"/run/lock/xone-mtnet-$iface.lock" || fail "can't open the lock file"
+flock -w 30 9 || fail "timed out waiting for another setup run"
+
+# Hardware acknowledges frames sent to this address, and paired controllers
+# look for it, so it can't be a randomized one. Controllers only connect to
+# 62:45:bx:xx:xx:xx, and some dongles have 6c:5d:3a:xx:xx:xx in their eFuse,
+# so rewrite those like xone_dongle does
+address=$(cat "/sys/class/net/$iface/phy80211/macaddress") ||
+	fail "can't read the hardware MAC address"
+case $address in
+62:*) ;;
+*) address=62:45:bd:${address#*:*:*:} ;;
+esac
+
+blocked() {
+	for soft in /sys/class/net/"$iface"/phy80211/rfkill*/soft; do
+		[ -e "$soft" ] && [ "$(cat "$soft")" != 0 ] && return 0
+	done
+	return 1
+}
+
+# xone_mtnet picks the channel when it attaches, as the interface comes up
+set_up() {
+	channel=$(cat "$param") || fail "can't read $param"
+	! blocked &&
+		ip -o link show "$iface" | grep -q '<[^>]*[<,]UP[,>]' &&
+		[ "$(cat "/sys/class/net/$iface/address")" = "$address" ] &&
+		iw dev "$iface" info | grep -q 'type monitor' &&
+		iw dev "$iface" info | grep -q "channel $channel "
+}
+
+[ -e "/sys/class/net/$iface" ] || exit 0
+set_up && exit 0
+
+for soft in /sys/class/net/"$iface"/phy80211/rfkill*/soft; do
+	[ -e "$soft" ] || continue
+	if [ "$(cat "$soft")" != 0 ]; then
+		echo 0 > "$soft" || fail "can't unblock the dongle's radio ($soft)"
+	fi
+done
+
+ip link set "$iface" down || fail "can't set the interface down"
+ip link set "$iface" address "$address" || fail "can't set the MAC address"
+iw dev "$iface" set type monitor || fail "can't set monitor mode"
+ip link set "$iface" up || fail "can't set the interface up"
+channel=$(cat "$param") || fail "can't read $param"
+[ "$channel" != 0 ] || fail "xone_mtnet didn't attach"
+iw dev "$iface" set channel "$channel" HT20 || fail "can't set channel $channel"

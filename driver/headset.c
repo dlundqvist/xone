@@ -34,6 +34,11 @@
 #define GIP_HS_POWER_ON_DELAY msecs_to_jiffies(250)
 #define GIP_HS_START_DELAY_MS 500
 
+/* a headset that asks again this soon still doesn't have enough (or too much) */
+#define GIP_HS_FLOW_REPEAT msecs_to_jiffies(3000)
+#define GIP_HS_FLOW_EXTRA 12
+#define GIP_HS_FLOW_MAX_FRAMES 384
+
 static struct gip_vidpid GIP_HS_CHECK_AUTH_IDS[] = {
 	{ 0x1532, 0x0a16 }, // Razer Thresher
 	{ 0x1532, 0x0a25 }, // Razer Kaira Pro
@@ -79,6 +84,16 @@ struct gip_headset {
 	struct hrtimer start_audio_timer;
 	void *buffer;
 
+	struct gip_headset_flow {
+		/* still to send in addition, or to leave out if negative */
+		atomic_t frames;
+		/* what the last packet asked for (1: more, -1: less, 0: neither) */
+		int dir;
+		/* the last request, which can span several packets */
+		int last_dir;
+		unsigned long last_time;
+	} flow;
+
 	struct gip_headset_stream {
 		struct snd_pcm_substream *substream;
 		snd_pcm_uframes_t pointer;
@@ -106,6 +121,17 @@ static void gip_headset_put(void *data)
 static void gip_headset_card_free(struct snd_card *card)
 {
 	gip_headset_put(card->private_data);
+}
+
+static int gip_headset_frame_size(struct gip_audio_config *cfg)
+{
+	return cfg->channels * sizeof(s16);
+}
+
+/* a packet can be one frame longer than usual, see gip_headset_next_length() */
+static int gip_headset_max_length(struct gip_audio_config *cfg)
+{
+	return cfg->buffer_size + gip_headset_frame_size(cfg);
 }
 
 static int gip_headset_pcm_open(struct snd_pcm_substream *sub)
@@ -170,7 +196,7 @@ static int gip_headset_pcm_trigger(struct snd_pcm_substream *sub, int cmd)
 
 	if (!stream->substream && sub->stream == SNDRV_PCM_STREAM_PLAYBACK)
 		memset(headset->buffer, 0,
-		       headset->client->audio_config_out.buffer_size);
+		       gip_headset_max_length(&headset->client->audio_config_out));
 
 	return 0;
 }
@@ -202,9 +228,7 @@ static bool gip_headset_advance_pointer(struct gip_headset_stream *stream,
 	/* pointer and period are counted in bytes, period_size in frames */
 	size_t period = snd_pcm_lib_period_bytes(stream->substream);
 
-	stream->pointer += len;
-	if (stream->pointer >= buf_size)
-		stream->pointer -= buf_size;
+	stream->pointer = (stream->pointer + len) % buf_size;
 
 	stream->period += len;
 	if (stream->period >= period) {
@@ -223,6 +247,11 @@ static bool gip_headset_copy_playback(struct gip_headset_stream *stream,
 	size_t buf_size = snd_pcm_lib_buffer_bytes(stream->substream);
 	size_t remaining = buf_size - stream->pointer;
 
+	/*
+	 * The buffer holds at least one packet of the usual length, and the
+	 * longest one has only one frame more (see gip_headset_max_length()).
+	 * So it never wraps around more than once.
+	 */
 	if (len <= remaining) {
 		memcpy(data, src + stream->pointer, len);
 	} else {
@@ -254,12 +283,79 @@ static bool gip_headset_copy_capture(struct gip_headset_stream *stream,
 	return gip_headset_advance_pointer(stream, len, buf_size);
 }
 
+/*
+ * The headset's clock never runs at exactly the same speed as ours, so its
+ * buffer would slowly run empty or full. To prevent that, it tells us in every
+ * packet how many bytes it wants to get in return: a bit more or less than
+ * usual if its buffer isn't as full as it should be (MS-GIPUSB, 3.2.5.1.5).
+ *
+ * The Elite controller (model 1698) checks its buffer every 2 seconds and then
+ * asks for one more frame in 4 packets, no matter how much is missing. That's
+ * just enough for the difference between the clocks, but its buffer can start
+ * with 10 ms too little. So if it asks again, send some more on top. Not too
+ * much though: it reacts slowly, so its buffer would swing up and down.
+ */
+static void gip_headset_update_flow(struct gip_headset *headset)
+{
+	struct gip_audio_config *cfg = &headset->client->audio_config_out;
+	struct gip_headset_flow *flow = &headset->flow;
+	int frames, dir;
+
+	/* USB packets have a fixed length for now */
+	if (headset->client->adapter->audio_packet_count != 1)
+		return;
+
+	/* the format isn't known yet */
+	if (!cfg->channels)
+		return;
+
+	/* at most one frame per ms, anything else doesn't make sense */
+	frames = (cfg->flow_rate - cfg->buffer_size) /
+		 gip_headset_frame_size(cfg);
+	if (abs(frames) > GIP_AUDIO_INTERVAL)
+		frames = 0;
+
+	dir = (frames > 0) - (frames < 0);
+	if (dir && dir != flow->dir) {
+		if (dir == flow->last_dir &&
+		    time_before(jiffies, flow->last_time + GIP_HS_FLOW_REPEAT))
+			frames += dir * GIP_HS_FLOW_EXTRA;
+
+		flow->last_dir = dir;
+		flow->last_time = jiffies;
+		dev_dbg(&headset->client->dev, "%s: wants %u bytes, frames=%d\n",
+			__func__, cfg->flow_rate, frames);
+	}
+
+	flow->dir = dir;
+	if (abs(atomic_read(&flow->frames)) < GIP_HS_FLOW_MAX_FRAMES)
+		atomic_add(frames, &flow->frames);
+}
+
+static int gip_headset_next_length(struct gip_headset *headset)
+{
+	struct gip_audio_config *cfg = &headset->client->audio_config_out;
+	int frames = atomic_read(&headset->flow.frames);
+
+	if (frames > 0) {
+		atomic_dec(&headset->flow.frames);
+		return cfg->buffer_size + gip_headset_frame_size(cfg);
+	}
+
+	if (frames < 0) {
+		atomic_inc(&headset->flow.frames);
+		return cfg->buffer_size - gip_headset_frame_size(cfg);
+	}
+
+	return cfg->buffer_size;
+}
+
 static enum hrtimer_restart gip_headset_send_samples(struct hrtimer *timer)
 {
 	struct gip_headset *headset = container_of(timer, typeof(*headset),
 						   timer);
-	struct gip_audio_config *cfg = &headset->client->audio_config_out;
 	struct snd_pcm_substream *sub = headset->playback.substream;
+	int len = gip_headset_next_length(headset);
 	bool elapsed = false;
 	int err;
 	unsigned long flags;
@@ -270,7 +366,7 @@ static enum hrtimer_restart gip_headset_send_samples(struct hrtimer *timer)
 		if (sub->runtime && snd_pcm_running(sub))
 			elapsed = gip_headset_copy_playback(&headset->playback,
 							    headset->buffer,
-							    cfg->buffer_size);
+							    len);
 
 		snd_pcm_stream_unlock_irqrestore(sub, flags);
 
@@ -280,7 +376,8 @@ static enum hrtimer_restart gip_headset_send_samples(struct hrtimer *timer)
 
 	if (headset->got_authenticated) {
 		/* retry if driver runs out of buffers */
-		err = gip_send_audio_samples(headset->client, headset->buffer);
+		err = gip_send_audio_samples(headset->client, headset->buffer,
+					     len);
 		if (err && err != -ENOSPC)
 			return HRTIMER_NORESTART;
 	}
@@ -504,7 +601,7 @@ static void gip_headset_register(struct work_struct *work)
 	struct gip_client *client = headset->client;
 	int err;
 
-	headset->buffer = kzalloc(client->audio_config_out.buffer_size,
+	headset->buffer = kzalloc(gip_headset_max_length(&client->audio_config_out),
 				  GFP_KERNEL);
 	if (!headset->buffer)
 		return;
@@ -626,6 +723,7 @@ static int gip_headset_op_audio_samples(struct gip_client *client,
 	unsigned long flags;
 
 	headset->got_audio_packet = true;
+	gip_headset_update_flow(headset);
 
 	if (!sub)
 		return 0;

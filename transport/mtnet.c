@@ -321,6 +321,8 @@ static struct {
 	/* Microsoft's dongles: the pin of the amplifier, and the setting of the chip's output */
 	u32 amplifier_pin, tx_alc, saved_tx_alc;
 	bool amplifier_on;
+	/* Something was changed for it, even if the rest failed */
+	bool amplifier_touched;
 	/* Wake on wireless */
 	u8 cmd_ep;
 	bool wow_armed;
@@ -1349,6 +1351,7 @@ static void mtnet_set_amplifier(void)
 	netdev_dbg(mtnet.ndev, "turning on the amplifier\n");
 	if (val != mtnet.tx_alc)
 		mtnet.saved_tx_alc = val;
+	mtnet.amplifier_touched = true;
 	mtnet.amplifier_on =
 		!mtnet_reg_write(MTNET_REG_TX_ALC_CFG_4, mtnet.tx_alc) &&
 		!mtnet_reg_rmw(MTNET_REG_PIN_OUTPUT, MTNET_PINS, mtnet.amplifier_pin) &&
@@ -1360,8 +1363,9 @@ static void mtnet_set_amplifier(void)
 /* mt76x2u expects it to be off */
 static void mtnet_stop_amplifier(void)
 {
-	if (!mtnet.amplifier_on)
+	if (!mtnet.amplifier_touched)
 		return;
+	mtnet.amplifier_touched = false;
 	mtnet.amplifier_on = false;
 	mtnet_reg_rmw(MTNET_REG_PIN_OUTPUT, MTNET_PINS, 0);
 	mtnet_reg_write(MTNET_REG_TX_ALC_CFG_4, mtnet.saved_tx_alc);
@@ -2536,6 +2540,7 @@ static void mtnet_init_radio(void)
 	u32 val;
 
 	mtnet.second_chain = false;
+	mtnet.amplifier_touched = false;
 	mtnet.amplifier_on = false;
 	mtnet.amplifier_pin = 0;
 	mtnet.tx_alc = 0;

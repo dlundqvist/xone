@@ -328,6 +328,8 @@ static struct {
 	u32 saved_rx_filter;
 	/* Set while the re-probe queued at resume hasn't brought the transport back */
 	bool reprobing;
+	/* Waiting for the whole system to be awake, see mtnet_reprobe() */
+	struct usb_interface *reprobe_intf;
 	/* The regulatory domain doesn't allow transmitting on the channel */
 	bool tx_blocked;
 	/* The dongle's interface: mt76x2u's callbacks are shared by all its devices */
@@ -2268,12 +2270,10 @@ static void mtnet_quiesce(void)
 
 /*
  * After a system resume the radio does not receive again until mt76x2u is
- * re-probed (seen on every resume; bouncing the interface is not enough). Queue
- * a USB reset: mt76x2u has no pre_reset/post_reset, so the USB core unbinds and
- * rebinds it right away, and the udev rule puts the new interface back into
- * monitor mode. The resume's own firmware reload took mt76x2u's "ROM patch
- * already applied" path, which leaves the ROM-patch semaphore held, so release
- * it first or the re-probe fails with -110.
+ * re-probed (seen on every resume; bouncing the interface is not enough), which
+ * mtnet_reprobe() does. The resume's own firmware reload took mt76x2u's "ROM
+ * patch already applied" path, which leaves the ROM-patch semaphore held, so
+ * release it first or the re-probe fails with -110.
  */
 static void mtnet_reprobe_after_resume(struct usb_interface *intf)
 {
@@ -2281,8 +2281,28 @@ static void mtnet_reprobe_after_resume(struct usb_interface *intf)
 		return;
 	mtnet_release_rom_semaphore();
 	WRITE_ONCE(mtnet.reprobing, true);
+	/* Hibernation can resume it more than once */
+	if (!mtnet.reprobe_intf)
+		mtnet.reprobe_intf = usb_get_intf(intf);
+}
+
+/*
+ * Queue a USB reset: mt76x2u has no pre_reset/post_reset, so the USB core
+ * unbinds and rebinds it, and the udev rule puts the new interface back into
+ * monitor mode. This waits until the whole system is awake. mac80211 only
+ * resumes after the dongle, and if that goes away meanwhile, it warns that the
+ * hardware became unavailable.
+ */
+static void mtnet_reprobe(void)
+{
+	struct usb_interface *intf = mtnet.reprobe_intf;
+
+	if (!intf)
+		return;
+	mtnet.reprobe_intf = NULL;
+	dev_info(&intf->dev, "resumed, re-probing the dongle\n");
 	usb_queue_reset_device(intf);
-	netdev_info(mtnet.ndev, "resumed, re-probing the dongle\n");
+	usb_put_intf(intf);
 }
 
 /*
@@ -2360,6 +2380,9 @@ static int mtnet_pm_notify(struct notifier_block *nb, unsigned long action, void
 {
 	unsigned long deadline, next = 0;
 
+	if (action == PM_POST_SUSPEND || action == PM_POST_HIBERNATION ||
+	    action == PM_POST_RESTORE)
+		mtnet_reprobe();
 	if (action != PM_SUSPEND_PREPARE && action != PM_HIBERNATION_PREPARE)
 		return NOTIFY_DONE;
 	mtnet_wait_for_reprobe();
@@ -2395,8 +2418,12 @@ static int mtnet_suspend_wrap(struct usb_interface *intf, pm_message_t message)
 	if (intf == READ_ONCE(mtnet.intf) && READ_ONCE(mtnet.running)) {
 		mtnet_quiesce();
 		quiesced = true;
-		/* mt76x2u's .suspend runs after mac80211's drv_stop: arm here */
-		if (READ_ONCE(wake)) {
+		/*
+		 * mt76x2u's .suspend runs after mac80211's drv_stop: arm here. Not when
+		 * hibernation turns the system off after saving it, as the dongle has
+		 * been resumed in between, and doesn't receive until it's re-probed.
+		 */
+		if (READ_ONCE(wake) && !READ_ONCE(mtnet.reprobing)) {
 			mtnet_reassert_wakeup();
 			mtnet_wow_arm();
 		}
@@ -2649,6 +2676,7 @@ static int __init mtnet_init(void)
 static void __exit mtnet_exit(void)
 {
 	unregister_pm_notifier(&mtnet_pm_nb);
+	mtnet_reprobe();
 	/* Reports every interface as going down, which stops the transport */
 	unregister_netdevice_notifier(&mtnet_nb);
 	destroy_workqueue(mtnet.wq);

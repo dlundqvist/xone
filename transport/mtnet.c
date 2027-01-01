@@ -2637,22 +2637,34 @@ static void mtnet_start(struct net_device *dev)
 	netdev_info(dev, "Xbox wireless transport on channel %d\n", active_channel);
 }
 
-static void mtnet_stop(void)
+/*
+ * Before the interface goes down, while frames and acknowledgments still get through. Not
+ * after a resume: the dongle doesn't receive anything until it's re-probed, and the
+ * controllers were turned off before.
+ */
+static void mtnet_disconnect_clients(void)
 {
 	u8 addrs[MTNET_MAX_CLIENTS][ETH_ALEN];
 	int i, count = 0;
 
-	if (!READ_ONCE(mtnet.running))
+	if (READ_ONCE(mtnet.reprobing))
 		return;
-	/* Event work still queued on mtnet.wq can free clients meanwhile */
+	/* Event work queued on mtnet.wq can free clients meanwhile */
 	spin_lock_bh(&mtnet.lock);
 	for (i = 0; i < MTNET_MAX_CLIENTS; i++)
 		if (mtnet.clients[i])
 			ether_addr_copy(addrs[count++], mtnet.clients[i]->address);
 	spin_unlock_bh(&mtnet.lock);
-	/* While frames are still received, to see when it's acknowledged */
 	for (i = 0; i < count; i++)
 		mtnet_send_disassoc(addrs[i]);
+}
+
+static void mtnet_stop(void)
+{
+	int i;
+
+	if (!READ_ONCE(mtnet.running))
+		return;
 	WRITE_ONCE(mtnet.running, false);
 	dev_remove_pack(&mtnet.ptype);
 	cancel_delayed_work_sync(&mtnet.timeout_work);
@@ -2677,6 +2689,8 @@ static int mtnet_notifier(struct notifier_block *nb, unsigned long event, void *
 
 	if (event == NETDEV_UP && mtnet_is_dongle_monitor(dev))
 		mtnet_start(dev);
+	else if (event == NETDEV_GOING_DOWN && dev == mtnet.ndev)
+		mtnet_disconnect_clients();
 	else if (event == NETDEV_DOWN && dev == mtnet.ndev)
 		mtnet_stop();
 	return NOTIFY_DONE;

@@ -326,10 +326,11 @@ static struct {
 	bool wow_armed;
 	bool gate_installed;	/* the wake poster may point at our stub */
 	u32 saved_rx_filter;
-	/* Set while the re-probe queued at resume hasn't brought the transport back */
+	/* Set while the re-probe after a resume hasn't brought the transport back */
 	bool reprobing;
-	/* Waiting for the whole system to be awake, see mtnet_reprobe() */
+	/* To be re-probed once the whole system is awake, see mtnet_reprobe() */
 	struct usb_interface *reprobe_intf;
+	struct work_struct reprobe_work;
 	/* The regulatory domain doesn't allow transmitting on the channel */
 	bool tx_blocked;
 	/* The dongle's interface: mt76x2u's callbacks are shared by all its devices */
@@ -2287,21 +2288,29 @@ static void mtnet_reprobe_after_resume(struct usb_interface *intf)
 }
 
 /*
- * Queue a USB reset: mt76x2u has no pre_reset/post_reset, so the USB core
+ * Reset the dongle: mt76x2u has no pre_reset/post_reset, so the USB core
  * unbinds and rebinds it, and the udev rule puts the new interface back into
- * monitor mode. This waits until the whole system is awake. mac80211 only
- * resumes after the dongle, and if that goes away meanwhile, it warns that the
- * hardware became unavailable.
+ * monitor mode. This only runs once the whole system is awake: mac80211 resumes
+ * after the dongle, and if that goes away meanwhile, it warns that the hardware
+ * became unavailable.
+ *
+ * usb_queue_reset_device() does the same, but the next suspend has to wait until
+ * it's done. This can't run on mtnet.wq, because unbinding waits for that.
  */
-static void mtnet_reprobe(void)
+static void mtnet_reprobe(struct work_struct *work)
 {
 	struct usb_interface *intf = mtnet.reprobe_intf;
+	struct usb_device *udev;
 
 	if (!intf)
 		return;
 	mtnet.reprobe_intf = NULL;
+	udev = interface_to_usbdev(intf);
 	dev_info(&intf->dev, "resumed, re-probing the dongle\n");
-	usb_queue_reset_device(intf);
+	if (!usb_lock_device_for_reset(udev, intf)) {
+		usb_reset_device(udev);
+		usb_unlock_device(udev);
+	}
 	usb_put_intf(intf);
 }
 
@@ -2309,15 +2318,16 @@ static void mtnet_reprobe(void)
  * A suspend that starts while that re-probe is still resetting the dongle and
  * probing mt76x2u hangs the system on the next resume (seen on Intel and
  * Snapdragon hosts, e.g. when systemd retries a failed suspend at once). Wait
- * for the transport to come back first. This runs before anything is frozen, so
- * udev can still put the new interface into monitor mode.
+ * until that's over, however long it takes, and then a while for the transport
+ * to come back. This runs before anything is frozen, so udev can still put the
+ * new interface into monitor mode.
  */
 static void mtnet_wait_for_reprobe(void)
 {
-	unsigned long deadline = jiffies + msecs_to_jiffies(MTNET_REPROBE_WAIT_MS);
+	unsigned long deadline;
 
-	if (!READ_ONCE(mtnet.reprobing))
-		return;
+	flush_work(&mtnet.reprobe_work);
+	deadline = jiffies + msecs_to_jiffies(MTNET_REPROBE_WAIT_MS);
 	while (READ_ONCE(mtnet.reprobing) && time_before(jiffies, deadline))
 		msleep(50);
 	if (READ_ONCE(mtnet.reprobing)) {
@@ -2382,7 +2392,7 @@ static int mtnet_pm_notify(struct notifier_block *nb, unsigned long action, void
 
 	if (action == PM_POST_SUSPEND || action == PM_POST_HIBERNATION ||
 	    action == PM_POST_RESTORE)
-		mtnet_reprobe();
+		schedule_work(&mtnet.reprobe_work);
 	if (action != PM_SUSPEND_PREPARE && action != PM_HIBERNATION_PREPARE)
 		return NOTIFY_DONE;
 	mtnet_wait_for_reprobe();
@@ -2659,6 +2669,7 @@ static int __init mtnet_init(void)
 	INIT_DELAYED_WORK(&mtnet.timeout_work, mtnet_timeout);
 	INIT_DELAYED_WORK(&mtnet.button_work, mtnet_button);
 	INIT_WORK(&mtnet.poweroff_work, mtnet_power_off_clients);
+	INIT_WORK(&mtnet.reprobe_work, mtnet_reprobe);
 	mtnet.ptype.type = htons(ETH_P_ALL);
 	mtnet.ptype.func = mtnet_rx;
 	mtnet.ptype.ignore_outgoing = true;
@@ -2676,7 +2687,9 @@ static int __init mtnet_init(void)
 static void __exit mtnet_exit(void)
 {
 	unregister_pm_notifier(&mtnet_pm_nb);
-	mtnet_reprobe();
+	/* If this is right after a resume, it may not even have been queued yet */
+	schedule_work(&mtnet.reprobe_work);
+	flush_work(&mtnet.reprobe_work);
 	/* Reports every interface as going down, which stops the transport */
 	unregister_netdevice_notifier(&mtnet_nb);
 	destroy_workqueue(mtnet.wq);

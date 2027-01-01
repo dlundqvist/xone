@@ -1511,11 +1511,20 @@ static void mtnet_stop_beacon(void)
 	mtnet.beacon_on = false;
 }
 
-/* Called repeatedly, so if starting the beacon fails, it's tried again until it works */
+/*
+ * Called repeatedly, so if starting the beacon fails, it's tried again until it works. The
+ * kernel drops frames that we send on a channel where the country doesn't allow it, but the
+ * chip's beacons don't pass through there, so they have to be stopped here.
+ */
 static void mtnet_update_beacon(void)
 {
 	int err;
 
+	if (mtnet.tx_blocked) {
+		if (mtnet.beacon_on)
+			mtnet_stop_beacon();
+		return;
+	}
 	if (mtnet.beacon_on && READ_ONCE(pairing) == mtnet.beacon_pairing)
 		return;
 	err = mtnet_set_tx_config();
@@ -2455,9 +2464,10 @@ static int mtnet_suspend_wrap(struct usb_interface *intf, pm_message_t message)
 		/*
 		 * mt76x2u's .suspend runs after mac80211's drv_stop: arm here. Not when
 		 * hibernation turns the system off after saving it, as the dongle has
-		 * been resumed in between, and doesn't receive until it's re-probed.
+		 * been resumed in between, and doesn't receive until it's re-probed. And
+		 * not where the beacons that it needs aren't allowed.
 		 */
-		if (READ_ONCE(wake) && !READ_ONCE(mtnet.reprobing)) {
+		if (READ_ONCE(wake) && !READ_ONCE(mtnet.reprobing) && !mtnet.tx_blocked) {
 			mtnet_reassert_wakeup();
 			mtnet_wow_arm();
 		}
@@ -2620,6 +2630,7 @@ static void mtnet_start(struct net_device *dev)
 	WRITE_ONCE(mtnet.reprobing, false);
 	mtnet_wrap_resume(to_usb_interface(dev->dev.parent));
 	dev_add_pack(&mtnet.ptype);
+	mtnet_check_channel();
 	mtnet_update_beacon();
 	queue_delayed_work(mtnet.wq, &mtnet.timeout_work, HZ);
 	queue_delayed_work(mtnet.wq, &mtnet.button_work, 0);

@@ -689,23 +689,24 @@ int gip_send_get_serial_number(struct gip_client *client)
 }
 EXPORT_SYMBOL_GPL(gip_send_get_serial_number);
 
-static void gip_copy_audio_samples(struct gip_client *client,
-				   void *samples, void *buf)
+static int gip_copy_audio_samples(struct gip_client *client,
+				  void *samples, int len, void *buf)
 {
-	struct gip_audio_config *cfg = &client->audio_config_out;
+	int count = client->adapter->audio_packet_count;
+	int fragment_size = len / count;
 	struct gip_header hdr = {};
 	void *src, *dest;
 	int hdr_len, i;
 
 	hdr.command = GIP_CMD_AUDIO_SAMPLES;
 	hdr.options = client->id | GIP_OPT_INTERNAL;
-	hdr.packet_length = cfg->fragment_size;
+	hdr.packet_length = fragment_size;
 
 	hdr_len = gip_get_header_length(&hdr);
 
-	for (i = 0; i < client->adapter->audio_packet_count; i++) {
-		src = samples + i * cfg->fragment_size;
-		dest = buf + i * cfg->packet_size;
+	for (i = 0; i < count; i++) {
+		src = samples + i * fragment_size;
+		dest = buf + i * (hdr_len + fragment_size);
 
 		/* sequence number is always greater than zero */
 		if (!++client->adapter->audio_sequence)
@@ -713,11 +714,17 @@ static void gip_copy_audio_samples(struct gip_client *client,
 
 		hdr.sequence = client->adapter->audio_sequence;
 		gip_encode_header(&hdr, dest);
-		memcpy(dest + hdr_len, src, cfg->fragment_size);
+		memcpy(dest + hdr_len, src, fragment_size);
 	}
+
+	return count * (hdr_len + fragment_size);
 }
 
-int gip_send_audio_samples(struct gip_client *client, void *samples)
+/*
+ * len is the size of the client's audio buffer. If the adapter sends it in a
+ * single packet, it can also be one sample per channel longer or shorter.
+ */
+int gip_send_audio_samples(struct gip_client *client, void *samples, int len)
 {
 	struct gip_adapter *adap = client->adapter;
 	struct gip_adapter_buffer buf = {};
@@ -732,11 +739,8 @@ int gip_send_audio_samples(struct gip_client *client, void *samples)
 		return err;
 	}
 
-	gip_copy_audio_samples(client, samples, buf.data);
-
 	/* set actual length */
-	buf.length = client->audio_config_out.packet_size *
-		     adap->audio_packet_count;
+	buf.length = gip_copy_audio_samples(client, samples, len, buf.data);
 
 	/* always fails on adapter removal */
 	err = adap->ops->submit_buffer(adap, &buf);
@@ -1689,8 +1693,6 @@ static int gip_handle_pkt_audio_samples(struct gip_client *client,
 		return gip_drop_busy_pkt(client, __func__);
 
 	out->flow_rate = le16_to_cpu(pkt->flow_rate);
-	if (out->flow_rate != out->buffer_size)
-		gip_dbg(client, "%s: Unusual flow rate control -> %u", __func__, out->flow_rate);
 
 	if (client->drv && client->drv->ops.audio_samples)
 		err = client->drv->ops.audio_samples(client, pkt->samples,

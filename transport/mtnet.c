@@ -1854,14 +1854,10 @@ static const struct usb_device_id mtnet_id_table[] = {
 MODULE_DEVICE_TABLE(usb, mtnet_id_table);
 #endif
 
-static bool mtnet_is_dongle_monitor(struct net_device *dev)
+static bool mtnet_is_dongle(struct device *dev)
 {
-	struct device *parent = dev->dev.parent;
-
-	if (dev->type != ARPHRD_IEEE80211_RADIOTAP || !parent || !parent->driver ||
-	    strcmp(parent->driver->name, "mt76x2u"))
-		return false;
-	return usb_match_id(to_usb_interface(parent), mtnet_id_table);
+	return dev && dev->driver && !strcmp(dev->driver->name, "mt76x2u") &&
+	       usb_match_id(to_usb_interface(dev), mtnet_id_table);
 }
 
 /*
@@ -2272,6 +2268,34 @@ static void mtnet_release_rom_semaphore(void)
 }
 
 /*
+ * The same before every sleep for a dongle that the transport doesn't run on, because
+ * it couldn't be set up or is a second one. Otherwise mt76x2u fails to resume it the
+ * second time, and crashes the kernel the third time.
+ */
+static int mtnet_release_other_semaphore(struct usb_device *udev, void *data)
+{
+	const __le32 val = cpu_to_le32(1);
+	const struct usb_device_id *id;
+	struct usb_interface *intf;
+
+	for (id = mtnet_id_table; id->idVendor; id++)
+		if (le16_to_cpu(udev->descriptor.idVendor) == id->idVendor &&
+		    le16_to_cpu(udev->descriptor.idProduct) == id->idProduct)
+			break;
+	if (!id->idVendor)
+		return 0;
+	usb_lock_device(udev);
+	intf = usb_ifnum_to_if(udev, 0);
+	if (intf && intf != READ_ONCE(mtnet.intf) && mtnet_is_dongle(&intf->dev))
+		usb_control_msg_send(udev, 0, MTNET_VEND_MULTI_WRITE,
+				     USB_DIR_OUT | USB_TYPE_VENDOR, 0,
+				     MTNET_REG_MCU_SEMAPHORE_03, &val, sizeof(val),
+				     MTNET_VEND_TIMEOUT_MS, GFP_KERNEL);
+	usb_unlock_device(udev);
+	return 0;
+}
+
+/*
  * ==========================================================================
  * TEMPORARY MECHANISM - NOT FOR UPSTREAM SUBMISSION (tracked as "Option B").
  * --------------------------------------------------------------------------
@@ -2435,6 +2459,7 @@ static int mtnet_pm_notify(struct notifier_block *nb, unsigned long action, void
 	if (action != PM_SUSPEND_PREPARE && action != PM_HIBERNATION_PREPARE)
 		return NOTIFY_DONE;
 	mtnet_wait_for_reprobe();
+	usb_for_each_dev(NULL, mtnet_release_other_semaphore);
 	if (!READ_ONCE(mtnet.running) || !mtnet_has_clients())
 		return NOTIFY_DONE;
 
@@ -2693,7 +2718,8 @@ static int mtnet_notifier(struct notifier_block *nb, unsigned long event, void *
 {
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
 
-	if (event == NETDEV_UP && mtnet_is_dongle_monitor(dev))
+	if (event == NETDEV_UP && dev->type == ARPHRD_IEEE80211_RADIOTAP &&
+	    mtnet_is_dongle(dev->dev.parent))
 		mtnet_start(dev);
 	else if (event == NETDEV_GOING_DOWN && dev == mtnet.ndev)
 		mtnet_disconnect_clients();

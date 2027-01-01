@@ -70,13 +70,32 @@
 #define MTNET_MAX_CLIENTS 8
 /* Beacons go out every 100 TU (102.4 ms) */
 #define MTNET_BEACON_TU 100
-#define MTNET_KEEPALIVE_MS 10
-/* Queued packets wait this long for a frame from the controller */
-#define MTNET_TXQ_WAIT_MS 100
 #define MTNET_TXQ_MAX 64
-/* Audio packets (8 ms each) to collect before sending, and to keep at most */
-#define MTNET_AUDIOQ_TARGET 2
+
+/*
+ * Controllers wake up every 8 ms (see mtnet_answer()). They can send more than one
+ * frame before they go back to sleep, so a frame this soon isn't from a new wake-up.
+ */
+#define MTNET_WAKE_MIN_MS 3
+/* They wait 2.2 ms for an answer. Sending an audio packet takes about 0.9 ms of that */
+#define MTNET_ANSWER_MAX_US 1300
+/* A controller that was sent nothing for this long was left out in its last wake-up */
+#define MTNET_LEFT_OUT_MS 12
+/* How long to keep a controller awake by sending it more */
+#define MTNET_AWAKE_MAX_MS 4
+/* An acknowledgment that hasn't arrived by now isn't coming */
+#define MTNET_ACK_TIMEOUT_US 2000
+/* In how many wake-ups to send a frame that isn't acknowledged, and how long for audio */
+#define MTNET_REPEAT_MAX 100
+#define MTNET_REPEAT_AUDIO_MS 30
+
+/* Audio packets (8 ms each): how long each one waits, and how many to keep at most */
+#define MTNET_AUDIO_DELAY_MS 8
 #define MTNET_AUDIOQ_MAX 8
+/* When there was none for this long, the audio has stopped */
+#define MTNET_AUDIO_STOP_MS 100
+/* HT rate for audio. At 6 Mb/s a packet takes 2 ms, longer than controllers stay awake */
+#define MTNET_AUDIO_MCS 3
 #define MTNET_CLIENT_TIMEOUT_MS 10000
 #define MTNET_PAIRING_TIMEOUT_MS 60000
 #define MTNET_BUTTON_MS 50
@@ -135,7 +154,7 @@
 
 /*
  * The hardware acknowledges frames sent to the address in MT_MAC_ADDR, and
- * recognizes acknowledgements to it. mac80211 doesn't program it for a monitor
+ * recognizes acknowledgments to it. mac80211 doesn't program it for a monitor
  * interface, so it keeps whatever address it last had - such as a random one
  * NetworkManager set for a scan - and then every frame to or from a controller
  * goes unacknowledged. Bits 31:16 of the second words aren't address bits.
@@ -144,6 +163,12 @@
 #define MTNET_REG_MAC_ADDR_DW1 0x100c
 #define MTNET_REG_MAC_BSSID_DW0 0x1010
 #define MTNET_REG_MAC_BSSID_DW1 0x1014
+
+/* How the chip sends HT frames and repeats frames */
+#define MTNET_REG_MM20_PROT_CFG 0x136c
+#define MTNET_PROT_CTRL GENMASK(17, 16)
+#define MTNET_REG_TX_RETRY_CFG 0x134c
+#define MTNET_TX_RETRY_SHORT GENMASK(7, 0)
 
 /* Beacons, which the chip sends from slot 0 of its beacon memory */
 #define MTNET_REG_BCN_BYPASS_MASK 0x108c
@@ -173,6 +198,7 @@
 #define MTNET_PAIR_RESP 0x02
 #define MTNET_ENABLE_ENCRYPTION 0x10
 #define MTNET_QOS_HDR_LEN 26
+#define MTNET_ACK_LEN 10
 #define MTNET_CCMP_HDR_LEN 8
 #define MTNET_CCMP_MIC_LEN 8
 #define MTNET_KEY_LEN 16
@@ -210,6 +236,10 @@ MODULE_PARM_DESC(idle_timeout, "Minutes without input before a controller is tur
 
 /* Version 0, 9 bytes long, with the rate field: 6 Mb/s in 500 kb/s units */
 static const u8 mtnet_radiotap[] = { 0, 0, 9, 0, 0x04, 0, 0, 0, 12 };
+/* Version 0, 11 bytes long, with the MCS field: 20 MHz, long guard interval */
+static const u8 mtnet_radiotap_audio[] = {
+	0, 0, 11, 0, 0, 0, 0x08, 0, 0x07, 0, MTNET_AUDIO_MCS
+};
 
 struct mtnet_client {
 	u8 address[ETH_ALEN];
@@ -219,18 +249,27 @@ struct mtnet_client {
 	unsigned long last_rx;
 	/* It has sent something since it associated */
 	bool active;
-	u64 last_reply_ns;
 	unsigned long last_stale;
 	unsigned long added;
 	u16 last_seq;
 	unsigned int plain_frames;
 	struct crypto_aead *aead;
 	struct gip_adapter *adapter;
-	/* GIP packets waiting for the controller to be awake (see mtnet_submit_buffer) */
+	/* GIP packets waiting for the controller to be awake (see mtnet_answer()) */
 	struct sk_buff_head txq;
-	/* Audio packets, which are sent at an even pace (see mtnet_send_audio) */
 	struct sk_buff_head audioq;
-	bool audio_started;
+	/* The frame that was sent last, until the controller acknowledges it */
+	struct sk_buff *frame;
+	u64 frame_ns;
+	unsigned int frame_tries;
+	/* When it last woke up, and when it was last sent something */
+	u64 wake_ns;
+	u64 sent_ns;
+	/* Since when it's awake and waits for a frame, or 0 */
+	u64 waiting_ns;
+	/* When the last audio packet was sent, and how many were in this wake-up */
+	u64 audio_ns;
+	unsigned int audio_sent;
 	/* Idle timeout: when the user last did something, and the last input report */
 	unsigned long last_input;
 	bool idle_off;
@@ -263,14 +302,16 @@ static struct {
 	/* The pairing flag in the beacon that the chip sends */
 	bool beacon_pairing;
 	struct delayed_work timeout_work;
-	struct delayed_work keepalive_work;
 	struct work_struct poweroff_work;
 	struct workqueue_struct *wq;
-	/* Keepalives can't wait for USB requests or client teardown */
-	struct workqueue_struct *txwq;
 	spinlock_t lock;
 	struct mtnet_client *clients[MTNET_MAX_CLIENTS];
 	atomic_t seq;
+	/* The frame on its way: when it was sent (0 once it's acknowledged), and to whom */
+	u64 sent_ns;
+	struct mtnet_client *sent_to;
+	bool mgmt_acked;
+	bool acks_seen;
 	bool running;
 	unsigned long pairing_since;
 	unsigned long last_unknown;
@@ -293,9 +334,28 @@ static struct {
 	struct usb_interface *intf;
 } mtnet;
 
-static void mtnet_xmit(struct sk_buff *skb)
+/* What's to know about a queued packet, in its skb->cb */
+struct mtnet_tx_info {
+	u64 queued_ns;
+	bool audio;
+	/* The answer to an encryption request, which already has its header */
+	bool enable_encryption;
+};
+
+static struct mtnet_tx_info *mtnet_tx_info(struct sk_buff *skb)
 {
-	memcpy(skb_push(skb, sizeof(mtnet_radiotap)), mtnet_radiotap, sizeof(mtnet_radiotap));
+	BUILD_BUG_ON(sizeof(struct mtnet_tx_info) > sizeof(skb->cb));
+	return (struct mtnet_tx_info *)skb->cb;
+}
+
+static void mtnet_xmit(struct sk_buff *skb, bool audio)
+{
+	if (audio)
+		memcpy(skb_push(skb, sizeof(mtnet_radiotap_audio)), mtnet_radiotap_audio,
+		       sizeof(mtnet_radiotap_audio));
+	else
+		memcpy(skb_push(skb, sizeof(mtnet_radiotap)), mtnet_radiotap,
+		       sizeof(mtnet_radiotap));
 	skb->dev = mtnet.ndev;
 	skb->protocol = htons(ETH_P_802_2);
 	skb->pkt_type = PACKET_OUTGOING;
@@ -318,14 +378,32 @@ static struct sk_buff *mtnet_alloc(unsigned int len)
 	return skb;
 }
 
+/*
+ * mt76 doesn't report whether injected frames were acknowledged, but monitor interfaces
+ * receive the acknowledgments too. Those don't say who sent them, so only one frame is on
+ * its way at a time: until its acknowledgment arrives, or won't anymore.
+ */
+static bool mtnet_tx_busy(u64 now)
+{
+	return mtnet.acks_seen && mtnet.sent_ns &&
+	       now - mtnet.sent_ns < MTNET_ACK_TIMEOUT_US * NSEC_PER_USEC;
+}
+
+/* Called with mtnet.lock held, right before the frame is sent. client: NULL for others */
+static void mtnet_expect_ack(struct mtnet_client *client, u64 now)
+{
+	mtnet.sent_ns = now;
+	mtnet.sent_to = client;
+}
+
 /* Management frame: 24-byte header, then the body */
-static int mtnet_send_mgmt(u16 fc, const u8 *addr, const void *body, unsigned int len)
+static struct sk_buff *mtnet_mgmt_frame(u16 fc, const u8 *addr, const void *body, unsigned int len)
 {
 	struct ieee80211_hdr_3addr *hdr;
 	struct sk_buff *skb = mtnet_alloc(sizeof(*hdr) + len);
 
 	if (!skb)
-		return -ENOMEM;
+		return NULL;
 	hdr = skb_put_zero(skb, sizeof(*hdr));
 	hdr->frame_control = cpu_to_le16(fc);
 	ether_addr_copy(hdr->addr1, addr);
@@ -334,16 +412,33 @@ static int mtnet_send_mgmt(u16 fc, const u8 *addr, const void *body, unsigned in
 	hdr->seq_ctrl = mtnet_next_seq();
 	if (len)
 		skb_put_data(skb, body, len);
-	mtnet_xmit(skb);
-	return 0;
+	return skb;
 }
 
-/*
- * Controllers are in power save: they stay awake briefly after each frame
- * they send, and Microsoft's firmware answers each one with a QoS Null
- * within 0.3 ms. A frame sent on our own schedule can land while the
- * controller sleeps, and long runs of those make it give up on the link.
- */
+/* Returns true if the frame was acknowledged. Can sleep */
+static bool mtnet_send_mgmt(u16 fc, const u8 *addr, const void *body, unsigned int len)
+{
+	struct sk_buff *skb = mtnet_mgmt_frame(fc, addr, body, len);
+	int i;
+
+	if (!skb)
+		return false;
+	spin_lock_bh(&mtnet.lock);
+	while (mtnet_tx_busy(ktime_get_ns())) {
+		spin_unlock_bh(&mtnet.lock);
+		usleep_range(100, 200);
+		spin_lock_bh(&mtnet.lock);
+	}
+	mtnet.mgmt_acked = false;
+	mtnet_expect_ack(NULL, ktime_get_ns());
+	spin_unlock_bh(&mtnet.lock);
+	mtnet_xmit(skb, false);
+
+	for (i = 0; i < 10 && !READ_ONCE(mtnet.mgmt_acked); i++)
+		usleep_range(100, 200);
+	return READ_ONCE(mtnet.mgmt_acked);
+}
+
 static void mtnet_send_null(const u8 *addr)
 {
 	struct ieee80211_qos_hdr *hdr;
@@ -358,7 +453,7 @@ static void mtnet_send_null(const u8 *addr)
 	ether_addr_copy(hdr->addr2, mtnet.ndev->dev_addr);
 	ether_addr_copy(hdr->addr3, mtnet.ndev->dev_addr);
 	hdr->seq_ctrl = mtnet_next_seq();
-	mtnet_xmit(skb);
+	mtnet_xmit(skb, false);
 }
 
 /* AAD and nonce as in IEEE 802.11 CCMP, for a QoS data frame with three addresses */
@@ -448,15 +543,16 @@ static struct ieee80211_qos_hdr *mtnet_push_qos_hdr(struct sk_buff *skb,
 
 /*
  * Only queues the packet: controllers sleep between the frames they send, so one
- * sent right away is mostly lost. mtnet_rx_data() sends the queue as the reply to
- * the controller's next frame, while it's awake.
+ * sent right away is mostly lost. mtnet_answer() sends it while they're awake.
  */
 static int mtnet_submit_buffer(struct gip_adapter *adap, struct gip_adapter_buffer *buf)
 {
 	struct mtnet_client *client = dev_get_drvdata(&adap->dev);
 	struct sk_buff *skb = buf->context;
 
+	mtnet_tx_info(skb)->queued_ns = ktime_get_ns();
 	if (buf->type == GIP_BUF_AUDIO) {
+		mtnet_tx_info(skb)->audio = true;
 		skb_put(skb, buf->length);
 		skb_queue_tail(&client->audioq, skb);
 		/* The controller went quiet: old audio is no use to it later */
@@ -473,13 +569,15 @@ static int mtnet_submit_buffer(struct gip_adapter *adap, struct gip_adapter_buff
 	return 0;
 }
 
-/* Adds the headers to a queued packet, encrypts it if needed, and sends it */
-static void mtnet_send_data(struct mtnet_client *client, struct sk_buff *skb)
+/* Adds the headers to a queued packet, and encrypts it if needed. Frees it if that fails */
+static struct sk_buff *mtnet_build_frame(struct mtnet_client *client, struct sk_buff *skb)
 {
 	u16 fc = IEEE80211_FTYPE_DATA | IEEE80211_STYPE_QOS_DATA | IEEE80211_FCTL_FROMDS;
 	unsigned int len = skb->len;
 	struct ieee80211_qos_hdr *hdr;
 
+	if (mtnet_tx_info(skb)->enable_encryption)
+		return skb;
 	if (client->encryption_enabled) {
 		u8 *ccmp = skb_push(skb, MTNET_CCMP_HDR_LEN);
 		u64 pn = ++client->tx_pn;
@@ -501,87 +599,203 @@ static void mtnet_send_data(struct mtnet_client *client, struct sk_buff *skb)
 				 (u8 *)hdr + MTNET_QOS_HDR_LEN + MTNET_CCMP_HDR_LEN, len, true);
 		if (err) {
 			netdev_dbg(mtnet.ndev, "encryption failed: %d\n", err);
-			kfree_skb(skb);
-			return;
+			dev_kfree_skb_any(skb);
+			return NULL;
 		}
 		skb_put(skb, MTNET_CCMP_MIC_LEN);
 	} else {
 		mtnet_push_qos_hdr(skb, client, fc);
 	}
-
-	mtnet_xmit(skb);
+	return skb;
 }
 
 /*
- * Audio is made every 8 ms, but controllers send a frame slightly less often, and not
- * evenly. Sending whatever is there would leave some of their frames without audio and
- * put two packets on the next, which is heard as pops. So collect a few packets first,
- * then send one for each frame, and a second one only when they pile up.
+ * Audio is made every 8 ms, and controllers wake up slightly less often. Each packet
+ * waits until it's 8 ms old, so there's still one to send when the next is made a bit
+ * late. A second one goes out in the same wake-up when that's due as well, which is how
+ * audio catches up after a wake-up that was missed. Without one that old, a newer one is
+ * better than none, except at the start.
  */
-static bool mtnet_send_audio(struct mtnet_client *client)
+static bool mtnet_audio_due(struct mtnet_client *client, u64 now)
 {
-	unsigned int len = skb_queue_len(&client->audioq);
-	unsigned int count = len > MTNET_AUDIOQ_TARGET ? 2 : 1;
 	struct sk_buff *skb;
-	bool sent = false;
+	unsigned long flags;
+	u64 age = 0;
 
-	if (!len)
-		client->audio_started = false;
-	else if (len >= MTNET_AUDIOQ_TARGET)
-		client->audio_started = true;
-	if (!client->audio_started)
+	/* mtnet_submit_buffer() can take packets out as well */
+	spin_lock_irqsave(&client->audioq.lock, flags);
+	skb = skb_peek(&client->audioq);
+	if (skb)
+		age = now - mtnet_tx_info(skb)->queued_ns;
+	spin_unlock_irqrestore(&client->audioq.lock, flags);
+	if (!skb)
 		return false;
-
-	while (count-- && (skb = skb_dequeue(&client->audioq))) {
-		mtnet_send_data(client, skb);
-		sent = true;
-	}
-	return sent;
+	if (age >= MTNET_AUDIO_DELAY_MS * NSEC_PER_MSEC)
+		return client->audio_sent < 2;
+	return !client->audio_sent &&
+	       now - client->audio_ns < MTNET_AUDIO_STOP_MS * NSEC_PER_MSEC;
 }
 
-/*
- * Sends the queued packets, and returns false if there were none. Called with
- * mtnet.lock held until they're handed to mac80211, so that packet numbers go out
- * in order.
- */
-static bool mtnet_send_queue(struct mtnet_client *client)
+/* Audio goes first, because it's only useful in time */
+static struct sk_buff *mtnet_next_packet(struct mtnet_client *client, u64 now)
 {
 	struct sk_buff *skb;
-	bool sent = false;
 
-	while ((skb = skb_dequeue(&client->txq))) {
-		mtnet_send_data(client, skb);
-		sent = true;
+	if (mtnet_audio_due(client, now)) {
+		skb = skb_dequeue(&client->audioq);
+		if (skb) {
+			client->audio_ns = now;
+			client->audio_sent++;
+			return skb;
+		}
 	}
-	return mtnet_send_audio(client) || sent;
+	return skb_dequeue(&client->txq);
 }
 
-/* Only for clients that went quiet: the others get a reply to each frame */
-static void mtnet_keepalive(struct work_struct *work)
+static void mtnet_free_frame(struct mtnet_client *client, bool delivered)
 {
-	u8 addrs[MTNET_MAX_CLIENTS][ETH_ALEN];
-	int i, count = 0;
-	u64 now, quiet;
+	/* The controller has the answer to its request, so it can decrypt what follows */
+	if (delivered && mtnet_tx_info(client->frame)->enable_encryption && client->aead)
+		client->encryption_enabled = true;
+	dev_kfree_skb_any(client->frame);
+	client->frame = NULL;
+}
 
-	spin_lock_bh(&mtnet.lock);
-	now = ktime_get_ns();
+/* Sends a copy of the client's frame: only the flags change when it's sent again */
+static void mtnet_send_frame(struct mtnet_client *client, u64 now)
+{
+	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)client->frame->data;
+	bool audio = mtnet_tx_info(client->frame)->audio;
+	struct sk_buff *skb;
+
+	/* The controller goes back to sleep after a frame without the More Data bit */
+	if (now - client->wake_ns < MTNET_AWAKE_MAX_MS * NSEC_PER_MSEC &&
+	    (mtnet_audio_due(client, now) || !skb_queue_empty(&client->txq)))
+		hdr->frame_control |= cpu_to_le16(IEEE80211_FCTL_MOREDATA);
+	else
+		hdr->frame_control &= ~cpu_to_le16(IEEE80211_FCTL_MOREDATA);
+	mtnet_expect_ack(client, now);
+	client->frame_tries++;
+	skb = skb_copy(client->frame, GFP_ATOMIC);
+	/* From now on it's a repeat, which the controller recognizes by this and the number */
+	hdr->frame_control |= cpu_to_le16(IEEE80211_FCTL_RETRY);
+	if (!skb)
+		return;
+	memset(skb->cb, 0, sizeof(skb->cb));
+	mtnet_xmit(skb, audio);
+}
+
+static void mtnet_send_next(struct mtnet_client *client, u64 now)
+{
+	struct sk_buff *skb = client->frame;
+
+	client->waiting_ns = 0;
+	client->sent_ns = now;
+	if (skb && (mtnet_tx_info(skb)->audio ?
+		    now - client->frame_ns > MTNET_REPEAT_AUDIO_MS * NSEC_PER_MSEC :
+		    client->frame_tries >= MTNET_REPEAT_MAX)) {
+		netdev_dbg(mtnet.ndev, "%pM didn't acknowledge a frame (%u bytes, audio %d)\n",
+			   client->address, skb->len, mtnet_tx_info(skb)->audio);
+		mtnet_free_frame(client, false);
+	}
+	while (!client->frame && (skb = mtnet_next_packet(client, now))) {
+		client->frame = mtnet_build_frame(client, skb);
+		client->frame_ns = now;
+		client->frame_tries = 0;
+	}
+	if (client->frame) {
+		mtnet_send_frame(client, now);
+	} else {
+		mtnet_expect_ack(client, now);
+		mtnet_send_null(client->address);
+	}
+}
+
+/* Sends a frame to the controller that went without one the longest */
+static void mtnet_send_waiting(u64 now)
+{
+	struct mtnet_client *next = NULL;
+	int i;
+
 	for (i = 0; i < MTNET_MAX_CLIENTS; i++) {
 		struct mtnet_client *client = mtnet.clients[i];
 
-		if (!client)
+		/* If it's too late for this one, it would be asleep when the frame gets there */
+		if (!client || !client->waiting_ns ||
+		    now - client->waiting_ns > MTNET_ANSWER_MAX_US * NSEC_PER_USEC)
 			continue;
-		quiet = now - client->last_reply_ns;
-		if (quiet <= 2 * MTNET_KEEPALIVE_MS * NSEC_PER_MSEC)
-			continue;
-		if (quiet > MTNET_TXQ_WAIT_MS * NSEC_PER_MSEC && mtnet_send_queue(client))
-			continue;
-		ether_addr_copy(addrs[count++], client->address);
+		if (!next || client->sent_ns < next->sent_ns)
+			next = client;
 	}
-	spin_unlock_bh(&mtnet.lock);
+	/* Don't let one that acknowledges nothing keep another from getting anything */
+	if (next && (!mtnet_tx_busy(now) ||
+		     now - next->sent_ns > MTNET_LEFT_OUT_MS * NSEC_PER_MSEC))
+		mtnet_send_next(next, now);
+}
 
-	for (i = 0; i < count; i++)
-		mtnet_send_null(addrs[i]);
-	queue_delayed_work(mtnet.txwq, &mtnet.keepalive_work, msecs_to_jiffies(MTNET_KEEPALIVE_MS));
+/*
+ * Controllers are in power save. Every 8 ms they wake up, send a frame, wait for one in
+ * return, and go back to sleep once they've acknowledged it, unless it has the More Data
+ * bit. A frame sent while they sleep is lost, and long runs of those make them give up on
+ * the link.
+ *
+ * So this answers a frame from the controller with one frame, as Microsoft's firmware
+ * does: the next packet, or a QoS Null if there's none. If there are more packets, the
+ * next one goes out when the acknowledgment arrives (see mtnet_rx_ack()). A frame that
+ * isn't acknowledged is sent again the next time, before any others, so that packets
+ * arrive in order.
+ *
+ * Called with mtnet.lock held until the frame is handed to mac80211, so that packet
+ * numbers go out in order.
+ */
+static void mtnet_answer(struct mtnet_client *client, bool always)
+{
+	u64 now = ktime_get_ns();
+
+	/* It sent another frame in the same wake-up */
+	if (!always && (now - client->wake_ns < MTNET_WAKE_MIN_MS * NSEC_PER_MSEC ||
+			now - client->sent_ns < MTNET_WAKE_MIN_MS * NSEC_PER_MSEC))
+		return;
+	client->wake_ns = now;
+	client->audio_sent = client->frame && mtnet_tx_info(client->frame)->audio;
+	client->waiting_ns = now;
+	mtnet_send_waiting(now);
+
+	/* Without acknowledgments, send everything at once, and hope for the best */
+	while (!mtnet.acks_seen && client->frame) {
+		struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)client->frame->data;
+		bool more = ieee80211_has_moredata(hdr->frame_control);
+
+		mtnet_free_frame(client, true);
+		if (more)
+			mtnet_send_next(client, now);
+	}
+}
+
+static void mtnet_rx_ack(void)
+{
+	struct mtnet_client *client;
+	u64 now = ktime_get_ns();
+
+	spin_lock_bh(&mtnet.lock);
+	if (mtnet_tx_busy(now)) {
+		client = mtnet.sent_to;
+		if (client && client->frame) {
+			struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)client->frame->data;
+
+			/* It stays awake if it was told that there's more */
+			if (ieee80211_has_moredata(hdr->frame_control))
+				client->waiting_ns = now;
+			mtnet_free_frame(client, true);
+		} else if (!client) {
+			mtnet.mgmt_acked = true;
+		}
+		mtnet.sent_ns = 0;
+		mtnet.sent_to = NULL;
+		mtnet_send_waiting(now);
+	}
+	mtnet.acks_seen = true;
+	spin_unlock_bh(&mtnet.lock);
 }
 
 static int mtnet_set_encryption_key(struct gip_adapter *adap, u8 *key, int len)
@@ -629,6 +843,8 @@ static void mtnet_remove_client(int index)
 	spin_lock_bh(&mtnet.lock);
 	client = mtnet.clients[index];
 	mtnet.clients[index] = NULL;
+	if (mtnet.sent_to == client)
+		mtnet.sent_to = NULL;
 	spin_unlock_bh(&mtnet.lock);
 	if (!client)
 		return;
@@ -636,18 +852,25 @@ static void mtnet_remove_client(int index)
 	gip_destroy_adapter(client->adapter);
 	skb_queue_purge(&client->txq);
 	skb_queue_purge(&client->audioq);
+	kfree_skb(client->frame);
 	if (client->aead)
 		crypto_free_aead(client->aead);
 	kfree_sensitive(client);
 }
 
-/* Tells a client to start over, so that both sides drop their session state */
+/*
+ * Tells a client to start over, so that both sides drop their session state. It's likely
+ * asleep, so this goes on until it wakes up and acknowledges it.
+ */
 static void mtnet_send_disassoc(const u8 *addr)
 {
 	__le16 reason = cpu_to_le16(MTNET_REASON_NOT_ASSOCIATED);
+	int i;
 
-	mtnet_send_mgmt(IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_DISASSOC, addr, &reason,
-			sizeof(reason));
+	for (i = 0; i < 20; i++)
+		if (mtnet_send_mgmt(IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_DISASSOC, addr,
+				    &reason, sizeof(reason)))
+			break;
 }
 
 static void mtnet_remove_address(const u8 *addr)
@@ -784,16 +1007,24 @@ static void mtnet_queue_event(u16 stype, const u8 *addr, u8 cmd)
 static void mtnet_enable_encryption(const u8 *addr)
 {
 	static const u8 enc_data[] = { MTNET_RESERVED_STYPE, MTNET_ENABLE_ENCRYPTION, 0x00, 0x00 };
+	struct sk_buff *skb = mtnet_mgmt_frame(IEEE80211_FTYPE_MGMT | MTNET_RESERVED_STYPE, addr,
+					       enc_data, sizeof(enc_data));
 	struct mtnet_client *client;
 
 	netdev_dbg(mtnet.ndev, "encryption request from %pM\n", addr);
-	mtnet_send_mgmt(IEEE80211_FTYPE_MGMT | MTNET_RESERVED_STYPE, addr, enc_data,
-			sizeof(enc_data));
+	if (!skb)
+		return;
+	mtnet_tx_info(skb)->enable_encryption = true;
 	spin_lock_bh(&mtnet.lock);
 	client = mtnet_find(addr);
-	if (client && client->aead)
-		client->encryption_enabled = true;
+	if (client) {
+		skb_queue_head(&client->txq, skb);
+		/* It waits for this, even if it just got another frame */
+		mtnet_answer(client, true);
+	}
 	spin_unlock_bh(&mtnet.lock);
+	if (!client)
+		dev_kfree_skb_any(skb);
 }
 
 static void mtnet_stale_session(struct mtnet_client *client)
@@ -899,7 +1130,6 @@ static void mtnet_rx_data(struct sk_buff *skb, u8 *f, unsigned int len)
 	struct mtnet_client *client;
 	u8 *payload = f + MTNET_QOS_HDR_LEN;
 	unsigned int plen;
-	bool reply = false;
 	u16 seq;
 
 	if (len < MTNET_QOS_HDR_LEN)
@@ -919,9 +1149,6 @@ static void mtnet_rx_data(struct sk_buff *skb, u8 *f, unsigned int len)
 	}
 	client->last_rx = jiffies;
 	client->active = true;
-	/* Answer while the controller is still awake */
-	client->last_reply_ns = ktime_get_ns();
-	reply = true;
 
 	/* QoS Null frames only keep the link alive */
 	if ((fc & IEEE80211_FCTL_STYPE) != IEEE80211_STYPE_QOS_DATA)
@@ -962,12 +1189,10 @@ static void mtnet_rx_data(struct sk_buff *skb, u8 *f, unsigned int len)
 	mtnet_note_input(client, payload, plen);
 	gip_process_buffer(client->adapter, payload, plen);
 out:
-	/* Anything queued, including what GIP just answered, replaces the QoS Null */
-	if (reply && mtnet_send_queue(client))
-		reply = false;
+	/* After GIP, whose answer can go out right away */
+	if (client)
+		mtnet_answer(client, false);
 	spin_unlock_bh(&mtnet.lock);
-	if (reply)
-		mtnet_send_null(addr2);
 }
 
 static int mtnet_rx(struct sk_buff *skb, struct net_device *dev, struct packet_type *pt,
@@ -991,7 +1216,7 @@ static int mtnet_rx(struct sk_buff *skb, struct net_device *dev, struct packet_t
 	if (skb_linearize(skb) || skb->len < sizeof(struct ieee80211_radiotap_header))
 		goto drop;
 	rt_len = get_unaligned_le16(skb->data + 2);
-	if (rt_len < sizeof(struct ieee80211_radiotap_header) || skb->len < rt_len + 24)
+	if (rt_len < sizeof(struct ieee80211_radiotap_header) || skb->len < rt_len + MTNET_ACK_LEN)
 		goto drop;
 	f = skb->data + rt_len;
 	len = skb->len - rt_len;
@@ -1012,15 +1237,21 @@ static int mtnet_rx(struct sk_buff *skb, struct net_device *dev, struct packet_t
 		if (off < rt_len && (skb->data[off] & IEEE80211_RADIOTAP_F_BADFCS))
 			goto drop;
 		if (off < rt_len && (skb->data[off] & IEEE80211_RADIOTAP_F_FCS)) {
-			if (len < 28)
+			if (len < MTNET_ACK_LEN + 4)
 				goto drop;
 			len -= 4;
 		}
 	}
-	if (!ether_addr_equal(f + 4, dev->dev_addr) || ether_addr_equal(f + 10, dev->dev_addr))
+	if (!ether_addr_equal(f + 4, dev->dev_addr))
 		goto drop;
 
 	fc = get_unaligned_le16(f);
+	if (ieee80211_is_ack(cpu_to_le16(fc))) {
+		mtnet_rx_ack();
+		goto drop;
+	}
+	if (len < 24 || ether_addr_equal(f + 10, dev->dev_addr))
+		goto drop;
 	switch (fc & IEEE80211_FCTL_FTYPE) {
 	case IEEE80211_FTYPE_DATA:
 		mtnet_rx_data(skb, f, len);
@@ -1147,6 +1378,20 @@ static void mtnet_set_radio(void)
 	mtnet_set_chains();
 	mtnet_set_amplifier();
 	mutex_unlock(lock);
+}
+
+/*
+ * Controllers are only awake for a moment (see mtnet_answer()). An RTS before each HT
+ * frame takes most of that. The chip resends a frame up to 15 times, which is over soon
+ * if the controller is awake. If it isn't, the last of them reach it when it wakes up the
+ * next time, and the answer it's waiting for then comes too late again. So like Microsoft's
+ * firmware, only resend it once.
+ */
+static int mtnet_set_tx_config(void)
+{
+	int err = mtnet_reg_rmw(MTNET_REG_MM20_PROT_CFG, MTNET_PROT_CTRL, 0);
+
+	return err ? err : mtnet_reg_rmw(MTNET_REG_TX_RETRY_CFG, MTNET_TX_RETRY_SHORT, 1);
 }
 
 static void mtnet_set_hw_address(void)
@@ -1523,7 +1768,7 @@ static void mtnet_timeout(struct work_struct *work)
 			struct gip_client *gc = c->adapter->clients[0];
 			bool ready = gc && device_is_registered(&gc->dev);
 
-			/* A lost setup packet is never resent, so start the client over */
+			/* The setup didn't get anywhere, so start the client over */
 			stalled = time_after(jiffies, c->added +
 						      msecs_to_jiffies(MTNET_SETUP_TIMEOUT_MS)) && !ready;
 			if (stalled)
@@ -2010,14 +2255,13 @@ static int (*mtnet_orig_reset_resume)(struct usb_interface *intf);
 
 /*
  * The transport's own periodic USB activity - the button/LED poll (vendor
- * control requests) and the keepalive - runs on non-freezable work, so without
- * this it keeps talking to the dongle while the system suspends. Stop all of it
- * before the device suspends; the re-probe after resume starts the transport
- * again from scratch.
+ * control requests) - runs on non-freezable work, so without this it keeps
+ * talking to the dongle while the system suspends. Stop all of it before the
+ * device suspends; the re-probe after resume starts the transport again from
+ * scratch.
  */
 static void mtnet_quiesce(void)
 {
-	cancel_delayed_work_sync(&mtnet.keepalive_work);
 	cancel_delayed_work_sync(&mtnet.button_work);
 	cancel_delayed_work_sync(&mtnet.timeout_work);
 }
@@ -2296,6 +2540,8 @@ static void mtnet_start(struct net_device *dev)
 	mtnet.wow_armed = false;
 	mtnet.gate_installed = false;
 	mtnet.tx_blocked = false;
+	mtnet.sent_ns = 0;
+	mtnet.acks_seen = false;
 	mtnet.ptype.dev = dev;
 	/*
 	 * If mt76x2u's probe took the "already applied" path, the semaphore is
@@ -2312,12 +2558,13 @@ static void mtnet_start(struct net_device *dev)
 	WRITE_ONCE(mtnet.reprobing, false);
 	mtnet_wrap_resume(to_usb_interface(dev->dev.parent));
 	dev_add_pack(&mtnet.ptype);
-	err = mtnet_start_beacon();
+	err = mtnet_set_tx_config();
+	if (!err)
+		err = mtnet_start_beacon();
 	if (err)
 		netdev_warn(dev, "can't start the beacon, so controllers won't find the dongle: %d\n",
 			    err);
 	queue_delayed_work(mtnet.wq, &mtnet.timeout_work, HZ);
-	queue_delayed_work(mtnet.txwq, &mtnet.keepalive_work, msecs_to_jiffies(MTNET_KEEPALIVE_MS));
 	queue_delayed_work(mtnet.wq, &mtnet.button_work, 0);
 	netdev_info(dev, "Xbox wireless transport on channel %d\n", active_channel);
 }
@@ -2329,18 +2576,18 @@ static void mtnet_stop(void)
 
 	if (!READ_ONCE(mtnet.running))
 		return;
-	WRITE_ONCE(mtnet.running, false);
-	dev_remove_pack(&mtnet.ptype);
 	/* Event work still queued on mtnet.wq can free clients meanwhile */
 	spin_lock_bh(&mtnet.lock);
 	for (i = 0; i < MTNET_MAX_CLIENTS; i++)
 		if (mtnet.clients[i])
 			ether_addr_copy(addrs[count++], mtnet.clients[i]->address);
 	spin_unlock_bh(&mtnet.lock);
+	/* While frames are still received, to see when it's acknowledged */
 	for (i = 0; i < count; i++)
 		mtnet_send_disassoc(addrs[i]);
+	WRITE_ONCE(mtnet.running, false);
+	dev_remove_pack(&mtnet.ptype);
 	cancel_delayed_work_sync(&mtnet.timeout_work);
-	cancel_delayed_work_sync(&mtnet.keepalive_work);
 	cancel_delayed_work_sync(&mtnet.button_work);
 	flush_workqueue(mtnet.wq);
 	for (i = 0; i < MTNET_MAX_CLIENTS; i++)
@@ -2377,18 +2624,12 @@ static int __init mtnet_init(void)
 	if (!mtnet.regbuf)
 		return -ENOMEM;
 	mtnet.wq = alloc_ordered_workqueue("xone_mtnet", 0);
-	mtnet.txwq = alloc_ordered_workqueue("xone_mtnet_tx", WQ_HIGHPRI);
-	if (!mtnet.wq || !mtnet.txwq) {
-		if (mtnet.wq)
-			destroy_workqueue(mtnet.wq);
-		if (mtnet.txwq)
-			destroy_workqueue(mtnet.txwq);
+	if (!mtnet.wq) {
 		kfree(mtnet.regbuf);
 		return -ENOMEM;
 	}
 	spin_lock_init(&mtnet.lock);
 	INIT_DELAYED_WORK(&mtnet.timeout_work, mtnet_timeout);
-	INIT_DELAYED_WORK(&mtnet.keepalive_work, mtnet_keepalive);
 	INIT_DELAYED_WORK(&mtnet.button_work, mtnet_button);
 	INIT_WORK(&mtnet.poweroff_work, mtnet_power_off_clients);
 	mtnet.ptype.type = htons(ETH_P_ALL);
@@ -2399,7 +2640,6 @@ static int __init mtnet_init(void)
 	err = register_netdevice_notifier(&mtnet_nb);
 	if (err) {
 		unregister_pm_notifier(&mtnet_pm_nb);
-		destroy_workqueue(mtnet.txwq);
 		destroy_workqueue(mtnet.wq);
 		kfree(mtnet.regbuf);
 	}
@@ -2411,7 +2651,6 @@ static void __exit mtnet_exit(void)
 	unregister_pm_notifier(&mtnet_pm_nb);
 	/* Reports every interface as going down, which stops the transport */
 	unregister_netdevice_notifier(&mtnet_nb);
-	destroy_workqueue(mtnet.txwq);
 	destroy_workqueue(mtnet.wq);
 	kfree(mtnet.regbuf);
 }

@@ -2331,7 +2331,10 @@ static void mtnet_reprobe_after_resume(struct usb_interface *intf)
  * became unavailable.
  *
  * usb_queue_reset_device() does the same, but the next suspend has to wait until
- * it's done. This can't run on mtnet.wq, because unbinding waits for that.
+ * it's done. This can't run on mtnet.wq, because unbinding waits for that. For the
+ * same reason, mtnet_stop() can't cancel it. It doesn't have to: if the dongle was
+ * unplugged meanwhile, usb_lock_device_for_reset() fails, and the interface is valid
+ * until usb_put_intf().
  */
 static void mtnet_reprobe(struct work_struct *work)
 {

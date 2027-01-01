@@ -41,8 +41,6 @@
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/hex.h>
-#include <linux/hrtimer.h>
-#include <linux/math64.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
@@ -70,9 +68,8 @@
 #endif
 
 #define MTNET_MAX_CLIENTS 8
-/* Beacons go out every 100 TU (102.4 ms), on the slot their timestamp names */
+/* Beacons go out every 100 TU (102.4 ms) */
 #define MTNET_BEACON_TU 100
-#define MTNET_BEACON_NS (MTNET_BEACON_TU * 1024 * NSEC_PER_USEC)
 #define MTNET_KEEPALIVE_MS 10
 /* Queued packets wait this long for a frame from the controller */
 #define MTNET_TXQ_WAIT_MS 100
@@ -147,6 +144,15 @@
 #define MTNET_REG_MAC_ADDR_DW1 0x100c
 #define MTNET_REG_MAC_BSSID_DW0 0x1010
 #define MTNET_REG_MAC_BSSID_DW1 0x1014
+
+/* Beacons, which the chip sends from slot 0 of its beacon memory */
+#define MTNET_REG_BCN_BYPASS_MASK 0x108c
+#define MTNET_REG_BEACON_TIME_CFG 0x1114
+#define MTNET_BEACON_TIME_INTVAL GENMASK(15, 0)
+#define MTNET_BEACON_TIME_EN (BIT(16) | GENMASK(18, 17) | BIT(19) | BIT(20))
+#define MTNET_BEACON_BASE 0xc000
+#define MTNET_BEACON_BODY_LEN (12 + 2 + 18)
+#define MTNET_TXWI_LEN 20
 
 /* The LED is active low on pin 2 of the MT_LED registers */
 #define MTNET_LED_PIN 2
@@ -252,12 +258,13 @@ static struct {
 	enum mtnet_led led;
 	bool button_down;
 	struct packet_type ptype;
-	struct hrtimer beacon_timer;
+	/* The pairing flag in the beacon that the chip sends */
+	bool beacon_pairing;
 	struct delayed_work timeout_work;
 	struct delayed_work keepalive_work;
 	struct work_struct poweroff_work;
 	struct workqueue_struct *wq;
-	/* Beacons and keepalives can't wait for USB requests or client teardown */
+	/* Keepalives can't wait for USB requests or client teardown */
 	struct workqueue_struct *txwq;
 	spinlock_t lock;
 	struct mtnet_client *clients[MTNET_MAX_CLIENTS];
@@ -327,50 +334,6 @@ static int mtnet_send_mgmt(u16 fc, const u8 *addr, const void *body, unsigned in
 		skb_put_data(skb, body, len);
 	mtnet_xmit(skb);
 	return 0;
-}
-
-/*
- * Controllers expect a beacon every 100 TU, on the slot the timestamp
- * names, as from a hardware beacon timer. A workqueue drifts by a few
- * milliseconds a beacon, so beacons come from an absolute hrtimer instead,
- * each stamped with the time of its slot.
- */
-#define MTNET_BEACON_BODY_LEN (12 + 2 + 18)
-
-static void mtnet_beacon_body(u8 *body, u64 timestamp)
-{
-	static const u8 prefix[] = { 0xdd, 0x10, 0x00, 0x50, 0xf2, 0x11, 0x01, 0x10 };
-	u8 *ie = body + 14;
-
-	memset(body, 0, MTNET_BEACON_BODY_LEN);
-	put_unaligned_le64(timestamp, body);
-	put_unaligned_le16(MTNET_BEACON_TU, body + 8);
-	put_unaligned_le16(0xc631, body + 10);
-	/* An empty SSID element sits at body[12..13], left zero */
-	memcpy(ie, prefix, sizeof(prefix));
-	ie[8] = READ_ONCE(pairing) ? 1 : 0;
-	ie[9] = 0xa5;
-	ie[10] = 0x30;
-	ie[11] = 0x99;
-	ie[12] = active_channel;
-}
-
-static enum hrtimer_restart mtnet_beacon(struct hrtimer *timer)
-{
-	static const u8 broadcast[ETH_ALEN] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
-	ktime_t slot = hrtimer_get_expires(timer);
-	u8 body[MTNET_BEACON_BODY_LEN];
-	u64 late;
-
-	late = hrtimer_forward_now(timer, ns_to_ktime(MTNET_BEACON_NS));
-	if (late > 1) {
-		netdev_dbg(mtnet.ndev, "beacon late: %llu slots missed\n", late - 1);
-		slot = ktime_sub_ns(hrtimer_get_expires(timer), MTNET_BEACON_NS);
-	}
-
-	mtnet_beacon_body(body, ktime_to_us(slot));
-	mtnet_send_mgmt(IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_BEACON, broadcast, body, sizeof(body));
-	return HRTIMER_RESTART;
 }
 
 /*
@@ -1199,6 +1162,91 @@ static void mtnet_set_hw_address(void)
 	}
 }
 
+/* 4 bytes at a time, through the same vendor request as registers */
+static int mtnet_mem_write(u32 addr, const u8 *data, unsigned int len)
+{
+	unsigned int i;
+	int err;
+
+	for (i = 0; i < len; i += 4) {
+		u32 val = 0;
+
+		memcpy(&val, data + i, min(4U, len - i));
+		err = mtnet_reg_write(addr + i, le32_to_cpu((__force __le32)val));
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
+/*
+ * Controllers set their clock by the timestamp in the beacons and wake up by it, so they
+ * have to be on time, and the chip's own timer sends them. That also keeps the dongle
+ * visible while the host sleeps. Layout is mt76x02's AP-mode beacon support: a TXWI and
+ * the frame in beacon memory slot 0, the slot enabled in the bypass mask, then the TBTT
+ * timer on.
+ */
+static int mtnet_start_beacon(void)
+{
+	static const u8 prefix[] = { 0xdd, 0x10, 0x00, 0x50, 0xf2, 0x11, 0x01, 0x10 };
+	const u8 *mac = mtnet.ndev->dev_addr;
+	u8 buf[MTNET_TXWI_LEN + 24 + MTNET_BEACON_BODY_LEN] = {};
+	struct ieee80211_hdr_3addr *hdr = (void *)(buf + MTNET_TXWI_LEN);
+	unsigned int flen = 24 + MTNET_BEACON_BODY_LEN;
+	u8 *body = buf + MTNET_TXWI_LEN + 24, *ie = body + 14;
+	bool pair = READ_ONCE(pairing);
+	u32 val;
+	int err;
+
+	/* TXWI: insert the TSF (flags TS), OFDM 6 Mb/s, no ACK, hardware sequence */
+	put_unaligned_le16(BIT(3), buf);
+	put_unaligned_le16(1 << 13, buf + 2);
+	buf[4] = BIT(1);
+	buf[5] = 0xff;
+	put_unaligned_le16(flen, buf + 6);
+
+	hdr->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_BEACON);
+	eth_broadcast_addr(hdr->addr1);
+	ether_addr_copy(hdr->addr2, mac);
+	ether_addr_copy(hdr->addr3, mac);
+
+	/* The chip fills in the timestamp, body[0..7]. body[12..13] is an empty SSID element */
+	put_unaligned_le16(MTNET_BEACON_TU, body + 8);
+	put_unaligned_le16(0xc631, body + 10);
+	memcpy(ie, prefix, sizeof(prefix));
+	ie[8] = pair ? 1 : 0;
+	ie[9] = 0xa5;
+	ie[10] = 0x30;
+	ie[11] = 0x99;
+	ie[12] = active_channel;
+
+	err = mtnet_reg_write(MTNET_REG_BCN_BYPASS_MASK, 0xffffffff);
+	if (!err)
+		err = mtnet_mem_write(MTNET_BEACON_BASE, buf, sizeof(buf));
+	if (!err)
+		err = mtnet_reg_write(MTNET_REG_MAC_BSSID_DW0, get_unaligned_le32(mac));
+	if (!err)
+		err = mtnet_reg_read(MTNET_REG_MAC_BSSID_DW1, &val);
+	if (!err)
+		err = mtnet_reg_write(MTNET_REG_MAC_BSSID_DW1,
+				      (val & ~GENMASK(15, 0)) | get_unaligned_le16(mac + 4));
+	if (!err)
+		err = mtnet_reg_write(MTNET_REG_BCN_BYPASS_MASK, 0xffffff7f);
+	if (!err)
+		err = mtnet_reg_rmw(MTNET_REG_BEACON_TIME_CFG,
+				    MTNET_BEACON_TIME_INTVAL | MTNET_BEACON_TIME_EN,
+				    (MTNET_BEACON_TU << 4) | MTNET_BEACON_TIME_EN);
+	if (!err)
+		mtnet.beacon_pairing = pair;
+	return err;
+}
+
+static void mtnet_stop_beacon(void)
+{
+	mtnet_reg_rmw(MTNET_REG_BEACON_TIME_CFG, BIT(16) | BIT(19) | BIT(20), 0);
+	mtnet_reg_write(MTNET_REG_BCN_BYPASS_MASK, 0xffffffff);
+}
+
 static void mtnet_set_led(enum mtnet_led led)
 {
 	u32 status;
@@ -1251,6 +1299,8 @@ static void mtnet_button(struct work_struct *work)
 		spin_unlock_bh(&mtnet.lock);
 	}
 	mtnet_set_led(led);
+	if (READ_ONCE(pairing) != mtnet.beacon_pairing)
+		mtnet_start_beacon();
 	mtnet_set_radio();
 	mtnet_set_hw_address();
 
@@ -1562,14 +1612,6 @@ static bool mtnet_is_dongle_monitor(struct net_device *dev)
 #define MTNET_REG_MAC_SYS_CTRL 0x1004
 #define MTNET_MAC_SYS_ENABLE_TX BIT(2)
 #define MTNET_MAC_SYS_ENABLE_RX BIT(3)
-#define MTNET_REG_MAC_BSSID_DW0 0x1010
-#define MTNET_REG_MAC_BSSID_DW1 0x1014
-#define MTNET_REG_BCN_BYPASS_MASK 0x108c
-#define MTNET_REG_BEACON_TIME_CFG 0x1114
-#define MTNET_BEACON_TIME_INTVAL GENMASK(15, 0)
-#define MTNET_BEACON_TIME_EN (BIT(16) | GENMASK(18, 17) | BIT(19) | BIT(20))
-#define MTNET_BEACON_BASE 0xc000
-#define MTNET_TXWI_LEN 20
 #define MTNET_REG_MCU_SEMAPHORE_03 0x07bc
 
 static bool wake = true;
@@ -1676,72 +1718,6 @@ static int mtnet_vwow_arm(void)
 	usleep_range(1000, 2000);
 	if (!err)
 		err = mtnet_vwow_param(MTNET_VWOW_TRAFFIC, MTNET_VWOW_TO_HOST);
-	return err;
-}
-
-/* 4 bytes at a time, through the same vendor request as registers */
-static int mtnet_mem_write(u32 addr, const u8 *data, unsigned int len)
-{
-	unsigned int i;
-	int err;
-
-	for (i = 0; i < len; i += 4) {
-		u32 val = 0;
-
-		memcpy(&val, data + i, min(4U, len - i));
-		err = mtnet_reg_write(addr + i, le32_to_cpu((__force __le32)val));
-		if (err)
-			return err;
-	}
-	return 0;
-}
-
-/*
- * The chip's own beacon timer keeps the dongle visible while the host sleeps.
- * Layout is mt76x02's AP-mode beacon support: a TXWI and the frame in beacon
- * memory slot 0, the slot enabled in the bypass mask, then the TBTT timer on.
- */
-static int mtnet_hw_beacon_start(void)
-{
-	const u8 *mac = mtnet.ndev->dev_addr;
-	u8 buf[MTNET_TXWI_LEN + 24 + MTNET_BEACON_BODY_LEN] = {};
-	struct ieee80211_hdr_3addr *hdr = (void *)(buf + MTNET_TXWI_LEN);
-	unsigned int flen = 24 + MTNET_BEACON_BODY_LEN;
-	u32 val;
-	int err;
-
-	/* TXWI: insert the TSF (flags TS), OFDM 6 Mb/s, no ACK, hardware sequence */
-	put_unaligned_le16(BIT(3), buf);
-	put_unaligned_le16(1 << 13, buf + 2);
-	buf[4] = BIT(1);
-	buf[5] = 0xff;
-	put_unaligned_le16(flen, buf + 6);
-
-	hdr->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_BEACON);
-	eth_broadcast_addr(hdr->addr1);
-	ether_addr_copy(hdr->addr2, mac);
-	ether_addr_copy(hdr->addr3, mac);
-	mtnet_beacon_body(buf + MTNET_TXWI_LEN + 24, 0);
-
-	err = mtnet_reg_write(MTNET_REG_BCN_BYPASS_MASK, 0xffffffff);
-	if (!err)
-		err = mtnet_mem_write(MTNET_BEACON_BASE, buf, sizeof(buf));
-	if (!err)
-		err = mtnet_reg_write(MTNET_REG_MAC_BSSID_DW0, get_unaligned_le32(mac));
-	if (!err)
-		err = mtnet_reg_read(MTNET_REG_MAC_BSSID_DW1, &val);
-	if (!err)
-		err = mtnet_reg_write(MTNET_REG_MAC_BSSID_DW1,
-				      (val & ~GENMASK(15, 0)) | get_unaligned_le16(mac + 4));
-	if (!err)
-		err = mtnet_reg_write(MTNET_REG_BCN_BYPASS_MASK, 0xffffff7f);
-	if (!err)
-		err = mtnet_reg_rmw(MTNET_REG_BEACON_TIME_CFG,
-				    MTNET_BEACON_TIME_INTVAL | MTNET_BEACON_TIME_EN,
-				    (MTNET_BEACON_TU << 4) | MTNET_BEACON_TIME_EN);
-	if (!err)
-		err = mtnet_reg_rmw(MTNET_REG_MAC_SYS_CTRL, 0,
-				    MTNET_MAC_SYS_ENABLE_TX | MTNET_MAC_SYS_ENABLE_RX);
 	return err;
 }
 
@@ -1940,7 +1916,7 @@ static int mtnet_wow_arm(void)
 			    MTNET_MAC_SYS_ENABLE_TX | MTNET_MAC_SYS_ENABLE_RX);
 	/* Beacon, so controllers keep seeing the dongle while the host sleeps */
 	if (!err)
-		err = mtnet_hw_beacon_start();
+		err = mtnet_start_beacon();
 	/* Receive only frames addressed to the dongle while suspended */
 	mtnet.saved_rx_filter = 0;
 	if (!err)
@@ -1970,7 +1946,7 @@ static int mtnet_wow_arm(void)
 
 /*
  * Resume disarm: put traffic routing back to the host (to-firmware silences
- * this build's radio), restore the receive filter, and hand beacons back.
+ * this build's radio), restore the receive filter, and stop the beacons.
  * Runs inside mt76x2u's resume wrap, before mac80211 reconfigures, so its
  * state machine sees a stopped radio (no drv_stop warning / disconnect).
  */
@@ -1980,8 +1956,7 @@ static void mtnet_wow_disarm(void)
 	mtnet_vwow_param(MTNET_VWOW_TRAFFIC, MTNET_VWOW_TO_HOST);
 	if (mtnet.saved_rx_filter)
 		mtnet_reg_write(MTNET_REG_RX_FILTR_CFG, mtnet.saved_rx_filter);
-	mtnet_reg_rmw(MTNET_REG_BEACON_TIME_CFG, BIT(16) | BIT(19) | BIT(20), 0);
-	mtnet_reg_write(MTNET_REG_BCN_BYPASS_MASK, 0xffffffff);
+	mtnet_stop_beacon();
 }
 
 static void mtnet_wow_finish(void)
@@ -2025,14 +2000,13 @@ static int (*mtnet_orig_reset_resume)(struct usb_interface *intf);
 
 /*
  * The transport's own periodic USB activity - the button/LED poll (vendor
- * control requests), the keepalive and the beacon timer - runs on
- * non-freezable work and a hrtimer, so without this it keeps talking to the
- * dongle while the system suspends. Stop all of it before the device suspends;
- * the re-probe after resume starts the transport again from scratch.
+ * control requests) and the keepalive - runs on non-freezable work, so without
+ * this it keeps talking to the dongle while the system suspends. Stop all of it
+ * before the device suspends; the re-probe after resume starts the transport
+ * again from scratch.
  */
 static void mtnet_quiesce(void)
 {
-	hrtimer_cancel(&mtnet.beacon_timer);
 	cancel_delayed_work_sync(&mtnet.keepalive_work);
 	cancel_delayed_work_sync(&mtnet.button_work);
 	cancel_delayed_work_sync(&mtnet.timeout_work);
@@ -2299,6 +2273,8 @@ static void mtnet_init_radio(void)
 
 static void mtnet_start(struct net_device *dev)
 {
+	int err;
+
 	if (READ_ONCE(mtnet.running))
 		return;
 	dev_hold(dev);
@@ -2326,10 +2302,10 @@ static void mtnet_start(struct net_device *dev)
 	WRITE_ONCE(mtnet.reprobing, false);
 	mtnet_wrap_resume(to_usb_interface(dev->dev.parent));
 	dev_add_pack(&mtnet.ptype);
-	/* Start on a slot boundary, so slot times are whole multiples of 100 TU */
-	hrtimer_start(&mtnet.beacon_timer,
-		      ns_to_ktime((div64_u64(ktime_get_ns(), MTNET_BEACON_NS) + 1) * MTNET_BEACON_NS),
-		      HRTIMER_MODE_ABS_SOFT);
+	err = mtnet_start_beacon();
+	if (err)
+		netdev_warn(dev, "can't start the beacon, so controllers won't find the dongle: %d\n",
+			    err);
 	queue_delayed_work(mtnet.wq, &mtnet.timeout_work, HZ);
 	queue_delayed_work(mtnet.txwq, &mtnet.keepalive_work, msecs_to_jiffies(MTNET_KEEPALIVE_MS));
 	queue_delayed_work(mtnet.wq, &mtnet.button_work, 0);
@@ -2353,13 +2329,13 @@ static void mtnet_stop(void)
 	spin_unlock_bh(&mtnet.lock);
 	for (i = 0; i < count; i++)
 		mtnet_send_disassoc(addrs[i]);
-	hrtimer_cancel(&mtnet.beacon_timer);
 	cancel_delayed_work_sync(&mtnet.timeout_work);
 	cancel_delayed_work_sync(&mtnet.keepalive_work);
 	cancel_delayed_work_sync(&mtnet.button_work);
 	flush_workqueue(mtnet.wq);
 	for (i = 0; i < MTNET_MAX_CLIENTS; i++)
 		mtnet_remove_client(i);
+	mtnet_stop_beacon();
 	mtnet_stop_amplifier();
 	mtnet_set_led(MTNET_LED_OFF);
 	mtnet_unwrap_resume(to_usb_interface(mtnet.ndev->dev.parent));
@@ -2401,12 +2377,6 @@ static int __init mtnet_init(void)
 		return -ENOMEM;
 	}
 	spin_lock_init(&mtnet.lock);
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0)
-	hrtimer_init(&mtnet.beacon_timer, CLOCK_MONOTONIC, HRTIMER_MODE_ABS_SOFT);
-	mtnet.beacon_timer.function = mtnet_beacon;
-#else
-	hrtimer_setup(&mtnet.beacon_timer, mtnet_beacon, CLOCK_MONOTONIC, HRTIMER_MODE_ABS_SOFT);
-#endif
 	INIT_DELAYED_WORK(&mtnet.timeout_work, mtnet_timeout);
 	INIT_DELAYED_WORK(&mtnet.keepalive_work, mtnet_keepalive);
 	INIT_DELAYED_WORK(&mtnet.button_work, mtnet_button);
